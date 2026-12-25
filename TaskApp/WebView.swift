@@ -345,16 +345,116 @@ struct WebViewContainer: UIViewRepresentable {
         } catch (e) {}
       }
 
-      // 在网页自己的 fetch 之前挂个钩子：任何改动或刷新任务列表后，让原生重排本地提醒
+      // 在网页自己的 fetch 之前挂个钩子：
+      // 1）任何改动或刷新任务列表后，让原生重排本地提醒；
+      // 2）启动时先用上次缓存的任务 / 设置立刻渲染，消灭「加载中…」等待，再在后台拉最新数据无感替换。
       var origFetch = window.fetch ? window.fetch.bind(window) : null;
+      var CACHE_PREFIX = 'tm.native.cache.v1:';
+      var CACHE_PATHS = {
+        '/api/tasks': true,
+        '/api/status': true,
+        '/api/settings': true,
+        '/api/devices': true
+      };
+      var cacheServed = {};
+      var freshRefreshScheduled = false;
+      var freshTasksRequested = false;
+      var freshRefreshAttempts = 0;
+
+      function apiPath(input) {
+        var raw = '';
+        try { raw = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+        try {
+          var u = new URL(raw, location.href);
+          if (u.origin !== location.origin) return '';
+          return u.pathname;
+        } catch (e) {
+          return '';
+        }
+      }
+
+      function readCache(path) {
+        try {
+          var raw = window.localStorage.getItem(CACHE_PREFIX + path);
+          if (!raw) return null;
+          JSON.parse(raw);
+          return raw;
+        } catch (e) {
+          try { window.localStorage.removeItem(CACHE_PREFIX + path); } catch (e2) {}
+          return null;
+        }
+      }
+
+      function writeCache(path, text) {
+        try { window.localStorage.setItem(CACHE_PREFIX + path, text); } catch (e) {}
+      }
+
+      function cacheResponse(text) {
+        return new Response(text, {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' }
+        });
+      }
+
+      function scheduleFreshRefresh() {
+        if (freshRefreshScheduled) return;
+        freshRefreshScheduled = true;
+        // 等网页 startPolling() 挂好 focus 监听后再触发：重新走网络拉最新任务并替换缓存内容
+        function poke() {
+          if (freshTasksRequested || freshRefreshAttempts >= 6) return;
+          freshRefreshAttempts += 1;
+          try {
+            window.dispatchEvent(new Event('focus'));
+          } catch (e) {}
+          setTimeout(poke, 400);
+        }
+        setTimeout(poke, 280);
+      }
+
       if (origFetch) {
         window.fetch = function (input, init) {
           var url = '';
           var method = 'GET';
           try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
           try { method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase(); } catch (e) {}
+          var path = apiPath(input);
+          var cacheable = method === 'GET' && !!path && !!CACHE_PATHS[path];
+
+          if (cacheable && !cacheServed[path]) {
+            cacheServed[path] = true;
+            var cached = readCache(path);
+            if (cached) {
+              if (path === '/api/tasks') {
+                // 列表先用缓存瞬间渲染；稍后通过 focus 事件拉真实数据更新界面和缓存
+                scheduleFreshRefresh();
+              } else {
+                // 状态 / 设置 / 设备列表不阻塞界面：后台悄悄刷新，下次启动用上新值
+                try {
+                  origFetch(input, init).then(function (res) {
+                    if (res && res.ok) {
+                      res.clone().text().then(function (text) {
+                        try { JSON.parse(text); writeCache(path, text); } catch (e) {}
+                      }).catch(function () {});
+                    }
+                  }).catch(function () {});
+                } catch (e) {}
+              }
+              return Promise.resolve(cacheResponse(cached));
+            }
+          }
+
+          if (cacheable && path === '/api/tasks') {
+            freshTasksRequested = true;
+          }
+
           return origFetch(input, init).then(function (res) {
             try {
+              if (cacheable && res && res.ok) {
+                res.clone().text().then(function (text) {
+                  try { JSON.parse(text); writeCache(path, text); } catch (e) {}
+                }).catch(function () {});
+              }
               if (url.indexOf('/api/') !== -1 && (method !== 'GET' || url.indexOf('/api/tasks') !== -1)) {
                 post('dataChanged');
               }
