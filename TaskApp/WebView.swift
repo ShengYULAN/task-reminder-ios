@@ -4,7 +4,6 @@ import Combine
 import WidgetKit
 
 private let appHost = "tasks.suixietai.dpdns.org"
-private let widgetKind = "TaskTodayWidget"
 
 final class WebViewModel: ObservableObject {
     @Published var isLoading = true
@@ -12,6 +11,7 @@ final class WebViewModel: ObservableObject {
     weak var webView: WKWebView?
     private var hasStartedLoad = false
     private var pendingPath: String?
+    private var pendingTab: String?
 
     func attach(_ webView: WKWebView) {
         self.webView = webView
@@ -20,18 +20,27 @@ final class WebViewModel: ObservableObject {
     func loadInitialIfNeeded() {
         guard !hasStartedLoad else { return }
         hasStartedLoad = true
-        load(path: pendingPath ?? "/")
+        let path = pendingPath ?? "/"
+        pendingPath = nil
+        load(path: path, tab: pendingTab)
     }
 
-    func load(path: String) {
+    func load(path: String, tab: String? = nil) {
         let normalized = path.hasPrefix("/") ? path : "/" + path
         guard let url = URL(string: "https://" + appHost + normalized) else { return }
+        pendingTab = tab
         pendingPath = normalized
         guard let webView = webView else { return }
         pendingPath = nil
         loadError = nil
         isLoading = true
         webView.load(URLRequest(url: url))
+    }
+
+    func consumePendingTab() -> String? {
+        let tab = pendingTab
+        pendingTab = nil
+        return tab
     }
 
     func retry() {
@@ -95,7 +104,12 @@ struct RootView: View {
         }
         .onOpenURL { url in
             if url.scheme?.lowercased() == "taskreminder" {
-                model.load(path: "/?view=today")
+                if url.host?.lowercased() == "week" {
+                    // 一周任务小组件：打开 App 的「未完成」页（按截止/提醒时间排序，能看到整周任务）
+                    model.load(path: "/", tab: "open")
+                } else {
+                    model.load(path: "/?view=today")
+                }
             }
         }
     }
@@ -171,8 +185,38 @@ struct WebViewContainer: UIViewRepresentable {
             model.isLoading = false
             model.loadError = nil
             webView.scrollView.refreshControl?.endRefreshing()
-            WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
+            WidgetCenter.shared.reloadAllTimelines()
+            applyPendingTabIfNeeded(webView)
             Task { await NotificationManager.shared.syncFromServer(force: false) }
+        }
+
+        private func applyPendingTabIfNeeded(_ webView: WKWebView) {
+            guard let tab = model.consumePendingTab() else { return }
+            let selector: String
+            switch tab {
+            case "open":
+                selector = "#tabOpen"
+            case "done":
+                selector = "#tabDone"
+            default:
+                selector = "#tabToday"
+            }
+            let js = """
+            (function () {
+              var selector = '\(selector)';
+              var tries = 0;
+              function check() {
+                var hint = document.getElementById('loadingHint');
+                var btn = document.querySelector(selector);
+                var loaded = hint && hint.classList.contains('hidden');
+                if (loaded && btn) { btn.click(); return; }
+                tries += 1;
+                if (tries < 50) { setTimeout(check, 150); }
+              }
+              setTimeout(check, 80);
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -284,7 +328,7 @@ struct WebViewContainer: UIViewRepresentable {
             guard message.name == "tmNative" else { return }
             if let body = message.body as? [String: Any], let type = body["type"] as? String {
                 if type == "dataChanged" {
-                    WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
+                    WidgetCenter.shared.reloadAllTimelines()
                     Task { await NotificationManager.shared.scheduleSync() }
                 }
             }
