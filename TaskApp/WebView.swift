@@ -1,14 +1,17 @@
 import SwiftUI
 import WebKit
 import Combine
+import WidgetKit
 
 private let appHost = "tasks.suixietai.dpdns.org"
+private let widgetKind = "TaskTodayWidget"
 
 final class WebViewModel: ObservableObject {
     @Published var isLoading = true
     @Published var loadError: String?
     weak var webView: WKWebView?
     private var hasStartedLoad = false
+    private var pendingPath: String?
 
     func attach(_ webView: WKWebView) {
         self.webView = webView
@@ -17,13 +20,15 @@ final class WebViewModel: ObservableObject {
     func loadInitialIfNeeded() {
         guard !hasStartedLoad else { return }
         hasStartedLoad = true
-        load(path: "/")
+        load(path: pendingPath ?? "/")
     }
 
     func load(path: String) {
-        guard let webView = webView else { return }
         let normalized = path.hasPrefix("/") ? path : "/" + path
         guard let url = URL(string: "https://" + appHost + normalized) else { return }
+        pendingPath = normalized
+        guard let webView = webView else { return }
+        pendingPath = nil
         loadError = nil
         isLoading = true
         webView.load(URLRequest(url: url))
@@ -86,6 +91,11 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .tmOpenURL)) { note in
             if let path = note.userInfo?["url"] as? String {
                 model.load(path: path)
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme?.lowercased() == "taskreminder" {
+                model.load(path: "/?view=today")
             }
         }
     }
@@ -161,6 +171,7 @@ struct WebViewContainer: UIViewRepresentable {
             model.isLoading = false
             model.loadError = nil
             webView.scrollView.refreshControl?.endRefreshing()
+            WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
             Task { await NotificationManager.shared.syncFromServer(force: false) }
         }
 
@@ -273,6 +284,7 @@ struct WebViewContainer: UIViewRepresentable {
             guard message.name == "tmNative" else { return }
             if let body = message.body as? [String: Any], let type = body["type"] as? String {
                 if type == "dataChanged" {
+                    WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
                     Task { await NotificationManager.shared.scheduleSync() }
                 }
             }

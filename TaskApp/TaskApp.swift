@@ -1,6 +1,7 @@
 import SwiftUI
 import UserNotifications
 import BackgroundTasks
+import WidgetKit
 
 @main
 struct TaskApp: App {
@@ -14,7 +15,8 @@ struct TaskApp: App {
         .onChange(of: scenePhase) { phase in
             switch phase {
             case .active:
-                // 回到前台时顺便和服务器对一下任务，重排本地提醒
+                // 回到前台时顺便和服务器对一下任务，重排本地提醒并刷新桌面小组件
+                WidgetCenter.shared.reloadTimelines(ofKind: "TaskTodayWidget")
                 Task { await NotificationManager.shared.syncFromServer(force: false) }
             case .background:
                 appDelegate.scheduleAppRefresh()
