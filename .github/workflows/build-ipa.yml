@@ -50,6 +50,12 @@ jobs:
           test -f "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_PATH/Info.plist"
+          test -d "$APP_PATH/PlugIns/TaskWidget.appex"
+          test -f "$APP_PATH/PlugIns/TaskWidget.appex/Info.plist"
+          test -f "$APP_PATH/PlugIns/TaskWidget.appex/TaskWidget"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/PlugIns/TaskWidget.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$APP_PATH/PlugIns/TaskWidget.appex/Info.plist"
+          test -f "$APP_PATH/AppIcon60x60@2x.png" || test -f "$APP_PATH/AppIcon60x60@3x.png" || true
           rm -rf Payload
           mkdir Payload
           cp -R "$APP_PATH" Payload/
