@@ -1,0 +1,65 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Prepare 1024 app icon
+        run: |
+          set -euo pipefail
+          ICON_SET="TaskApp/Assets.xcassets/AppIcon.appiconset"
+          curl -fsSL "https://tasks.suixietai.dpdns.org/icons/icon-512.png" -o /tmp/tm-icon-512.png
+          sips -z 1024 1024 /tmp/tm-icon-512.png --out "$ICON_SET/AppIcon-1024.png" >/dev/null
+          file "$ICON_SET/AppIcon-1024.png"
+
+      - name: Build app without code signing
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project TaskApp.xcodeproj \
+            -target TaskApp \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Release-iphoneos/TaskApp.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_PATH/Info.plist"
+          rm -rf Payload
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry TaskReminder-unsigned.ipa Payload
+          ls -lh TaskReminder-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaskReminder-unsigned-ipa
+          path: TaskReminder-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error

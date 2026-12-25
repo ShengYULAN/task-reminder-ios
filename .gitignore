@@ -1,0 +1,8 @@
+.DS_Store
+build/
+DerivedData/
+Payload/
+*.ipa
+xcuserdata/
+*.xcuserstate
+TaskApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
