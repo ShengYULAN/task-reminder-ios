@@ -1,11 +1,92 @@
 import WidgetKit
 import SwiftUI
 import Foundation
+import AppIntents
 
 // 和主 App 共用同一个线上任务服务（数据来自 /api/tasks 和 /api/settings）
 private let appBaseURL = "https://tasks.suixietai.dpdns.org"
 private let widgetKindName = "TaskTodayWidget"
 private let weekWidgetKindName = "TaskWeekWidget"
+
+// MARK: - 显示时间范围（点小组件左上角的时间标题可切换：一天 / 三天 / 一周 / 30天）
+
+enum WeekRangeOption: Int, CaseIterable, Hashable {
+    case oneDay = 1
+    case threeDays = 3
+    case week = 7
+    case month = 30
+
+    var title: String {
+        switch self {
+        case .oneDay: return "一天"
+        case .threeDays: return "三天"
+        case .week: return "一周"
+        case .month: return "30天"
+        }
+    }
+}
+
+enum WeekRangeSettings {
+    private static let daysKey = "tm.widget.week.rangeDays"
+    private static let pickerOpenKey = "tm.widget.week.pickerOpen"
+
+    static var selected: WeekRangeOption {
+        get {
+            let stored = UserDefaults.standard.integer(forKey: daysKey)
+            return WeekRangeOption(rawValue: stored) ?? .week
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: daysKey)
+        }
+    }
+
+    static var selectedDays: Int { selected.rawValue }
+
+    static var isPickerOpen: Bool {
+        get { UserDefaults.standard.bool(forKey: pickerOpenKey) }
+        set { UserDefaults.standard.set(newValue, forKey: pickerOpenKey) }
+    }
+
+    static func apply(_ range: WeekRangeOption) {
+        selected = range
+        isPickerOpen = false
+    }
+}
+
+// MARK: - 小组件交互（点「一周 ⌄」展开时间范围选项，再点一个选项立刻切换）
+
+struct ToggleWeekRangePickerIntent: AppIntent {
+    static var title: LocalizedStringResource = "展开或收起时间范围"
+    static var description = IntentDescription("展开或收起小组件上的时间范围选项")
+    static var openAppWhenRun: Bool { false }
+
+    func perform() async throws -> some IntentResult {
+        WeekRangeSettings.isPickerOpen.toggle()
+        WidgetCenter.shared.reloadTimelines(ofKind: weekWidgetKindName)
+        return .result()
+    }
+}
+
+struct SelectWeekRangeIntent: AppIntent {
+    static var title: LocalizedStringResource = "切换显示的时间范围"
+    static var description = IntentDescription("在一天、三天、一周和 30 天之间切换小组件显示范围")
+    static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "显示天数")
+    var days: Int
+
+    init(days: Int) {
+        self.days = days
+    }
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        WeekRangeSettings.apply(WeekRangeOption(rawValue: days) ?? .week)
+        WidgetCenter.shared.reloadTimelines(ofKind: weekWidgetKindName)
+        return .result()
+    }
+}
 
 // MARK: - API 数据模型
 
@@ -735,14 +816,20 @@ struct WeekModel {
     let overdueCount: Int
     let dateRangeText: String
     let isStale: Bool
+    let range: WeekRangeOption
+    let isPickerOpen: Bool
 
-    init(entry: TaskEntry) {
+    init(entry: TaskEntry, range: WeekRangeOption = .week, pickerOpen: Bool = false) {
         let offset = entry.offsetMinutes
         let cal = calendar(for: offset)
         let start = dayStartDate(entry.date, offsetMinutes: offset)
-        let end = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86400)
+        let rangeDays = max(1, range.rawValue)
+        let end = cal.date(byAdding: .day, value: rangeDays, to: start) ?? start.addingTimeInterval(Double(rangeDays) * 86400)
         let startMs = start.timeIntervalSince1970 * 1000.0
         let endMs = end.timeIntervalSince1970 * 1000.0
+
+        self.range = range
+        self.isPickerOpen = pickerOpen
 
         var overdueDrafts: [WeekTaskDraft] = []
         var pendingDrafts: [WeekTaskDraft] = []
@@ -798,7 +885,7 @@ struct WeekModel {
 
             let planDate = Date(timeIntervalSince1970: planMs / 1000.0)
             let dayStart = cal.startOfDay(for: planDate)
-            let dayIndex = max(0, min(6, cal.dateComponents([.day], from: start, to: dayStart).day ?? 0))
+            let dayIndex = max(0, min(rangeDays - 1, cal.dateComponents([.day], from: start, to: dayStart).day ?? 0))
             let weekday = cal.dateComponents([.weekday], from: planDate).weekday ?? 1
             let dayLabel: String
             if dayIndex == 0 {
@@ -841,9 +928,32 @@ struct WeekModel {
         self.overdueCount = overdueSorted.count
         self.pendingCount = overdueSorted.count + pendingSorted.count
         self.completedCount = completedSorted.count
-        let endLast = end.addingTimeInterval(-1)
-        self.dateRangeText = monthDayText(start, offsetMinutes: offset) + " – " + monthDayText(endLast, offsetMinutes: offset)
+        if range == .oneDay {
+            let weekday = cal.dateComponents([.weekday], from: start).weekday ?? 1
+            self.dateRangeText = monthDayText(start, offsetMinutes: offset) + " " + weekdayName(weekday)
+        } else {
+            let endLast = end.addingTimeInterval(-1)
+            self.dateRangeText = monthDayText(start, offsetMinutes: offset) + " – " + monthDayText(endLast, offsetMinutes: offset)
+        }
         self.isStale = entry.isStale
+    }
+
+    var rangeDays: Int { max(1, range.rawValue) }
+
+    var emptyTitle: String {
+        range == .oneDay ? "今天没有安排" : "未来 \(rangeDays) 天没有安排"
+    }
+
+    var smallEmptyTitle: String {
+        range == .oneDay ? "今天\n没安排" : "未来 \(rangeDays) 天\n没安排"
+    }
+
+    var allDoneText: String {
+        range == .oneDay ? "今天的任务都完成啦 🎉" : "这 \(rangeDays) 天的任务都完成啦 🎉"
+    }
+
+    var allDoneFooterText: String {
+        range == .oneDay ? "今天的任务全部完成 🎉" : "这 \(rangeDays) 天的任务全部完成 🎉"
     }
 
     var badgeText: String {
@@ -885,7 +995,8 @@ struct WeekTimelineProvider: TimelineProvider {
                 let now = Date()
                 let nowMs = now.timeIntervalSince1970 * 1000.0
                 let start = dayStartDate(now, offsetMinutes: offset)
-                let end = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86400)
+                let rangeDays = WeekRangeSettings.selectedDays
+                let end = cal.date(byAdding: .day, value: rangeDays, to: start) ?? start.addingTimeInterval(Double(rangeDays) * 86400)
                 let endMs = end.timeIntervalSince1970 * 1000.0
                 var points: [Double] = []
                 for task in base.tasks where task.completed != true {
@@ -897,8 +1008,8 @@ struct WeekTimelineProvider: TimelineProvider {
                     let entryDate = Date(timeIntervalSince1970: ms / 1000.0 + 1.0)
                     entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
                 }
-                // 每天零点切一条，让「今天/明天」和 7 天窗口跟着日期往后滚
-                for dayOffset in 1...7 {
+                // 每天零点切一条，让「今天/明天」和时间窗口跟着日期往后滚
+                for dayOffset in 1...max(1, rangeDays) {
                     if let midnight = cal.date(byAdding: .day, value: dayOffset, to: start) {
                         let entryDate = midnight.addingTimeInterval(2.0)
                         if entryDate > now {
@@ -921,15 +1032,27 @@ struct WeekHeaderView: View {
     var dateSize: CGFloat = 12
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text("一周")
-                .font(.system(size: titleSize, weight: .heavy))
-                .foregroundStyle(Palette.text)
+        HStack(alignment: .center, spacing: 5) {
+            Button(intent: ToggleWeekRangePickerIntent()) {
+                HStack(spacing: 3) {
+                    Text(model.range.title)
+                        .font(.system(size: titleSize, weight: .heavy))
+                        .foregroundStyle(Palette.text)
+                    Image(systemName: model.isPickerOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: max(8, titleSize * 0.62), weight: .bold))
+                        .foregroundStyle(Palette.secondary)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换时间范围，当前\(model.range.title)")
+
             Text(model.dateRangeText)
                 .font(.system(size: dateSize, weight: .medium))
                 .foregroundStyle(Palette.secondary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.72)
             Spacer(minLength: 2)
             if model.isStale {
                 Image(systemName: "wifi.exclamationmark")
@@ -944,6 +1067,54 @@ struct WeekHeaderView: View {
                 .background(Palette.accentSoft, in: Capsule())
                 .lineLimit(1)
         }
+    }
+}
+
+struct WeekRangePickerView: View {
+    let selected: WeekRangeOption
+    var compact: Bool = false
+
+    var body: some View {
+        if compact {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 5),
+                    GridItem(.flexible(), spacing: 5)
+                ],
+                spacing: 5
+            ) {
+                ForEach(WeekRangeOption.allCases, id: \.rawValue) { option in
+                    rangeButton(option, fontSize: 11, verticalPadding: 4.5)
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                ForEach(WeekRangeOption.allCases, id: \.rawValue) { option in
+                    rangeButton(option, fontSize: 12, verticalPadding: 5)
+                }
+            }
+        }
+    }
+
+    private func rangeButton(_ option: WeekRangeOption, fontSize: CGFloat, verticalPadding: CGFloat) -> some View {
+        Button(intent: SelectWeekRangeIntent(days: option.rawValue)) {
+            Text(option.title)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(option == selected ? Color.white : Palette.text)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, verticalPadding)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(option == selected ? Palette.accent : Color.white.opacity(0.78))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(option == selected ? Color.clear : Palette.secondary.opacity(0.22), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("显示\(option.title)")
     }
 }
 
@@ -1026,6 +1197,8 @@ struct WeekTaskRowView: View {
 }
 
 struct WeekEmptyView: View {
+    let rangeDays: Int
+
     var body: some View {
         VStack(spacing: 6) {
             Image(systemName: "calendar")
@@ -1033,7 +1206,7 @@ struct WeekEmptyView: View {
                 .foregroundStyle(Palette.accent)
                 .frame(width: 34, height: 34)
                 .background(Palette.accentSoft, in: Circle())
-            Text("未来 7 天没有安排")
+            Text(rangeDays == 1 ? "今天没有安排" : "未来 \(rangeDays) 天没有安排")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(Palette.text)
             Text("好好休息，或点开「任务」加一条")
@@ -1050,14 +1223,26 @@ struct WeekSmallWidgetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Text("一周")
-                    .font(.system(size: 12.5, weight: .heavy))
-                    .foregroundStyle(Palette.text)
+                Button(intent: ToggleWeekRangePickerIntent()) {
+                    HStack(spacing: 2) {
+                        Text(model.range.title)
+                            .font(.system(size: 12.5, weight: .heavy))
+                            .foregroundStyle(Palette.text)
+                        Image(systemName: model.isPickerOpen ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换时间范围，当前\(model.range.title)")
+
                 Text(model.dateRangeText)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.72)
                 Spacer(minLength: 0)
                 if model.isStale {
                     Image(systemName: "wifi.exclamationmark")
@@ -1065,9 +1250,15 @@ struct WeekSmallWidgetView: View {
                         .foregroundStyle(Palette.danger)
                 }
             }
-            if model.rows.isEmpty {
+            if model.isPickerOpen {
+                WeekRangePickerView(selected: model.range, compact: true)
                 Spacer(minLength: 0)
-                Text("未来 7 天\n没安排")
+                Text("选一个时间范围")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+            } else if model.rows.isEmpty {
+                Spacer(minLength: 0)
+                Text(model.smallEmptyTitle)
                     .font(.system(size: 19, weight: .heavy))
                     .foregroundStyle(Palette.text)
                     .lineSpacing(1)
@@ -1115,7 +1306,7 @@ struct WeekSmallWidgetView: View {
                         }
                     }
                 } else {
-                    Text("这 7 天的任务都完成啦 🎉")
+                    Text(model.allDoneText)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Palette.accent)
                 }
@@ -1134,8 +1325,16 @@ struct WeekMediumWidgetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             WeekHeaderView(model: model)
-            if model.rows.isEmpty {
-                WeekEmptyView()
+            if model.isPickerOpen {
+                WeekRangePickerView(selected: model.range)
+                Spacer(minLength: 0)
+                Text("选一个时间范围 · 当前：\(model.range.title) \(model.dateRangeText)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } else if model.rows.isEmpty {
+                WeekEmptyView(rangeDays: model.rangeDays)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(visibleTasks) { task in
@@ -1164,8 +1363,20 @@ struct WeekLargeWidgetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             WeekHeaderView(model: model, titleSize: 16, dateSize: 12.5)
-            if model.rows.isEmpty {
-                WeekEmptyView()
+            if model.isPickerOpen {
+                WeekRangePickerView(selected: model.range)
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("选一个时间范围")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.text)
+                    Text("当前显示：\(model.range.title) · \(model.dateRangeText)，点一下上面的选项立刻切换")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.secondary)
+                        .lineLimit(2)
+                }
+            } else if model.rows.isEmpty {
+                WeekEmptyView(rangeDays: model.rangeDays)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(visibleTasks) { task in
@@ -1186,9 +1397,10 @@ struct WeekLargeWidgetView: View {
     private var footerText: String {
         let more = max(0, model.rows.count - visibleTasks.count)
         if more > 0 { return "还有 \(more) 项 · 点击打开「任务」查看全部" }
-        if model.pendingCount == 0 { return "这 7 天的任务全部完成 🎉" }
+        if model.pendingCount == 0 { return model.allDoneFooterText }
         if model.overdueCount > 0 { return "共 \(model.rows.count) 项 · 含逾期 \(model.overdueCount) 项 · 点击打开「任务」" }
-        return "共 \(model.rows.count) 项 · 今天起 7 天 · 点击打开「任务」"
+        if model.rangeDays == 1 { return "共 \(model.rows.count) 项 · 今天 · 点击打开「任务」" }
+        return "共 \(model.rows.count) 项 · 今天起 \(model.rangeDays) 天 · 点击打开「任务」"
     }
 }
 
@@ -1219,7 +1431,11 @@ struct TaskWeekEntryView: View {
 
     @ViewBuilder
     private var content: some View {
-        let model = WeekModel(entry: entry)
+        let model = WeekModel(
+            entry: entry,
+            range: WeekRangeSettings.selected,
+            pickerOpen: WeekRangeSettings.isPickerOpen
+        )
         switch family {
         case .systemSmall:
             WeekSmallWidgetView(model: model)
@@ -1257,7 +1473,7 @@ struct TaskWeekWidget: Widget {
             TaskWeekEntryView(entry: entry)
         }
         .configurationDisplayName("一周任务")
-        .description("显示今天起 7 天的任务：日期、截止时间和完成状态")
+        .description("默认显示今天起 7 天；点左上角时间可切换一天、三天、一周或 30 天")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }
