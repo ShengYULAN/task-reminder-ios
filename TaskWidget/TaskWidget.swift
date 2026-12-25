@@ -5,6 +5,7 @@ import Foundation
 // 和主 App 共用同一个线上任务服务（数据来自 /api/tasks 和 /api/settings）
 private let appBaseURL = "https://tasks.suixietai.dpdns.org"
 private let widgetKindName = "TaskTodayWidget"
+private let weekWidgetKindName = "TaskWeekWidget"
 
 // MARK: - API 数据模型
 
@@ -60,6 +61,30 @@ extension TaskEntry {
             TaskItem(id: "sample-4", title: "预约下周体检", notes: nil, dueAt: nil, remindAt: ms + 2.0 * hour, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms)
         ]
         return TaskEntry(date: now, tasks: tasks, offsetMinutes: 480, isStale: false, errorMessage: nil, fetchedAt: now)
+    }
+
+    static var sampleWeek: TaskEntry {
+        let now = Date()
+        let ms = now.timeIntervalSince1970 * 1000.0
+        let offset = 480
+        let cal = calendar(for: offset)
+        let start = cal.startOfDay(for: now)
+        let hour = 3600.0 * 1000.0
+
+        func at(_ dayOffset: Int, _ hourOfDay: Double) -> Double {
+            let day = cal.date(byAdding: .day, value: dayOffset, to: start) ?? start.addingTimeInterval(Double(dayOffset) * 86400)
+            return day.timeIntervalSince1970 * 1000.0 + hourOfDay * hour
+        }
+
+        let tasks: [TaskItem] = [
+            TaskItem(id: "sample-w1", title: "整理本周工作计划", notes: nil, dueAt: at(0, 9), remindAt: at(0, 9), earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-w2", title: "回复客户邮件", notes: nil, dueAt: at(1, 10), remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-w3", title: "去超市买鸡蛋和牛奶", notes: nil, dueAt: at(2, 18), remindAt: at(2, 18), earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-w4", title: "确认物料申请规格型号", notes: nil, dueAt: at(3, 12), remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-w5", title: "预约下周体检", notes: nil, dueAt: at(5, 15), remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-w6", title: "整理今天的会议纪要", notes: nil, dueAt: at(0, 8), remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: true, completedAt: ms, createdAt: ms, updatedAt: ms)
+        ]
+        return TaskEntry(date: now, tasks: tasks, offsetMinutes: offset, isStale: false, errorMessage: nil, fetchedAt: now)
     }
 }
 
@@ -668,7 +693,552 @@ struct TaskWidgetEntryView: View {
     }
 }
 
+// MARK: - 一周任务（今天起 7 天）
+
+private func validTimestamp(_ value: Double?) -> Double? {
+    guard let value = value, value > 0 else { return nil }
+    return value
+}
+
+private func weekdayName(_ weekday: Int) -> String {
+    let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+    let idx = max(0, min(6, weekday - 1))
+    return names[idx]
+}
+
+private func monthDayText(_ date: Date, offsetMinutes: Int) -> String {
+    let comps = calendar(for: offsetMinutes).dateComponents([.month, .day], from: date)
+    return "\(comps.month ?? 1)/\(comps.day ?? 1)"
+}
+
+struct WeekTaskRow: Identifiable {
+    let id: String
+    let title: String
+    let dayLabel: String
+    let dayDateLabel: String
+    let timeLabel: String
+    let dayIndex: Int
+    let isOverdue: Bool
+    let isCompleted: Bool
+}
+
+private struct WeekTaskDraft {
+    let row: WeekTaskRow
+    let sortMs: Double
+    let createdMs: Double
+}
+
+struct WeekModel {
+    let rows: [WeekTaskRow]
+    let pendingCount: Int
+    let completedCount: Int
+    let overdueCount: Int
+    let dateRangeText: String
+    let isStale: Bool
+
+    init(entry: TaskEntry) {
+        let offset = entry.offsetMinutes
+        let cal = calendar(for: offset)
+        let start = dayStartDate(entry.date, offsetMinutes: offset)
+        let end = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86400)
+        let startMs = start.timeIntervalSince1970 * 1000.0
+        let endMs = end.timeIntervalSince1970 * 1000.0
+
+        var overdueDrafts: [WeekTaskDraft] = []
+        var pendingDrafts: [WeekTaskDraft] = []
+        var completedDrafts: [WeekTaskDraft] = []
+
+        for task in entry.tasks {
+            let completed = task.completed == true
+            let due = validTimestamp(task.dueAt)
+            let remind = validTimestamp(task.remindAt)
+            let created = task.createdAt ?? 0
+            let rawTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rawTitle.isEmpty ? "未命名任务" : rawTitle
+
+            // 已过期且没完成的：单独置顶成「逾期」
+            if !completed, let due = due, due < startMs {
+                let dueDate = Date(timeIntervalSince1970: due / 1000.0)
+                let row = WeekTaskRow(
+                    id: task.id,
+                    title: title,
+                    dayLabel: "逾期",
+                    dayDateLabel: monthDayText(dueDate, offsetMinutes: offset),
+                    timeLabel: clockText(due, offsetMinutes: offset) + " 截止",
+                    dayIndex: -1,
+                    isOverdue: true,
+                    isCompleted: false
+                )
+                overdueDrafts.append(WeekTaskDraft(row: row, sortMs: due, createdMs: created))
+                continue
+            }
+
+            // 计划时间：落在窗口内的截止时间优先，其次才是提醒时间
+            let dueInside: Bool = {
+                guard let due = due else { return false }
+                return due >= startMs && due < endMs
+            }()
+            let remindInside: Bool = {
+                guard let remind = remind else { return false }
+                return remind >= startMs && remind < endMs
+            }()
+            guard dueInside || remindInside else { continue }
+
+            let planMs: Double
+            let usesDue: Bool
+            if dueInside, let due = due {
+                planMs = due
+                usesDue = true
+            } else if let remind = remind {
+                planMs = remind
+                usesDue = false
+            } else {
+                continue
+            }
+
+            let planDate = Date(timeIntervalSince1970: planMs / 1000.0)
+            let dayStart = cal.startOfDay(for: planDate)
+            let dayIndex = max(0, min(6, cal.dateComponents([.day], from: start, to: dayStart).day ?? 0))
+            let weekday = cal.dateComponents([.weekday], from: planDate).weekday ?? 1
+            let dayLabel: String
+            if dayIndex == 0 {
+                dayLabel = "今天"
+            } else if dayIndex == 1 {
+                dayLabel = "明天"
+            } else {
+                dayLabel = weekdayName(weekday)
+            }
+            let timeLabel = clockText(planMs, offsetMinutes: offset) + (usesDue ? " 截止" : " 提醒")
+            let row = WeekTaskRow(
+                id: task.id,
+                title: title,
+                dayLabel: dayLabel,
+                dayDateLabel: monthDayText(planDate, offsetMinutes: offset),
+                timeLabel: timeLabel,
+                dayIndex: dayIndex,
+                isOverdue: false,
+                isCompleted: completed
+            )
+            let draft = WeekTaskDraft(row: row, sortMs: planMs, createdMs: created)
+            if completed {
+                completedDrafts.append(draft)
+            } else {
+                pendingDrafts.append(draft)
+            }
+        }
+
+        let sortClosure: (WeekTaskDraft, WeekTaskDraft) -> Bool = { a, b in
+            if a.sortMs != b.sortMs { return a.sortMs < b.sortMs }
+            if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
+            return a.row.id < b.row.id
+        }
+
+        let overdueSorted = overdueDrafts.sorted(by: sortClosure)
+        let pendingSorted = pendingDrafts.sorted(by: sortClosure)
+        let completedSorted = completedDrafts.sorted(by: sortClosure)
+
+        self.rows = overdueSorted.map { $0.row } + pendingSorted.map { $0.row } + completedSorted.map { $0.row }
+        self.overdueCount = overdueSorted.count
+        self.pendingCount = overdueSorted.count + pendingSorted.count
+        self.completedCount = completedSorted.count
+        let endLast = end.addingTimeInterval(-1)
+        self.dateRangeText = monthDayText(start, offsetMinutes: offset) + " – " + monthDayText(endLast, offsetMinutes: offset)
+        self.isStale = entry.isStale
+    }
+
+    var badgeText: String {
+        if rows.isEmpty { return "暂无" }
+        if pendingCount == 0 { return "全部完成" }
+        return "\(pendingCount) 项待办"
+    }
+
+    var nextPending: WeekTaskRow? {
+        rows.first { !$0.isCompleted }
+    }
+}
+
+// MARK: - 一周任务时间线
+
+struct WeekTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> TaskEntry {
+        TaskEntry.sampleWeek
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (TaskEntry) -> Void) {
+        if context.isPreview {
+            completion(TaskEntry.sampleWeek)
+            return
+        }
+        Task {
+            let entry = await TaskDataLoader.loadEntry()
+            completion(entry)
+        }
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<TaskEntry>) -> Void) {
+        Task {
+            let base = await TaskDataLoader.loadEntry()
+            var entries: [TaskEntry] = [base]
+            if base.errorMessage == nil {
+                let offset = base.offsetMinutes
+                let cal = calendar(for: offset)
+                let now = Date()
+                let nowMs = now.timeIntervalSince1970 * 1000.0
+                let start = dayStartDate(now, offsetMinutes: offset)
+                let end = cal.date(byAdding: .day, value: 7, to: start) ?? start.addingTimeInterval(7 * 86400)
+                let endMs = end.timeIntervalSince1970 * 1000.0
+                var points: [Double] = []
+                for task in base.tasks where task.completed != true {
+                    if let remind = task.remindAt, remind > nowMs, remind < endMs { points.append(remind) }
+                    if let due = task.dueAt, due > nowMs, due < endMs { points.append(due) }
+                }
+                let unique = Array(Set(points)).sorted().prefix(10)
+                for ms in unique {
+                    let entryDate = Date(timeIntervalSince1970: ms / 1000.0 + 1.0)
+                    entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
+                }
+                // 每天零点切一条，让「今天/明天」和 7 天窗口跟着日期往后滚
+                for dayOffset in 1...7 {
+                    if let midnight = cal.date(byAdding: .day, value: dayOffset, to: start) {
+                        let entryDate = midnight.addingTimeInterval(2.0)
+                        if entryDate > now {
+                            entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
+                        }
+                    }
+                }
+            }
+            entries.sort { $0.date < $1.date }
+            completion(Timeline(entries: entries, policy: .after(Date(timeIntervalSinceNow: 30 * 60))))
+        }
+    }
+}
+
+// MARK: - 一周任务界面
+
+struct WeekHeaderView: View {
+    let model: WeekModel
+    var titleSize: CGFloat = 15
+    var dateSize: CGFloat = 12
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("一周")
+                .font(.system(size: titleSize, weight: .heavy))
+                .foregroundStyle(Palette.text)
+            Text(model.dateRangeText)
+                .font(.system(size: dateSize, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 2)
+            if model.isStale {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.danger)
+            }
+            Text(model.badgeText)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Palette.accentSoft, in: Capsule())
+                .lineLimit(1)
+        }
+    }
+}
+
+struct WeekTaskRowView: View {
+    let task: WeekTaskRow
+    var titleSize: CGFloat = 13.5
+    var timeSize: CGFloat = 10.5
+
+    var body: some View {
+        HStack(spacing: 6) {
+            statusIcon
+            VStack(alignment: .leading, spacing: 0) {
+                Text(task.dayLabel)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(dayColor)
+                    .lineLimit(1)
+                Text(task.dayDateLabel)
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 36, alignment: .leading)
+            Text(task.title)
+                .font(.system(size: titleSize, weight: task.isCompleted ? .regular : .semibold))
+                .foregroundStyle(task.isCompleted ? Palette.done : Palette.text)
+                .strikethrough(task.isCompleted, color: Palette.done)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            if !task.timeLabel.isEmpty {
+                Text(task.timeLabel)
+                    .font(.system(size: timeSize, weight: .semibold))
+                    .foregroundStyle(timeColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(timeBackground, in: Capsule())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+        }
+        .frame(minHeight: 22)
+    }
+
+    @ViewBuilder
+    private var statusIcon: some View {
+        ZStack {
+            if task.isCompleted {
+                Circle()
+                    .fill(Palette.accent)
+                    .frame(width: 15, height: 15)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 7.5, weight: .heavy))
+                    .foregroundStyle(.white)
+            } else {
+                Circle()
+                    .strokeBorder(task.isOverdue ? Palette.danger.opacity(0.75) : Palette.secondary.opacity(0.45), lineWidth: 1.5)
+                    .frame(width: 15, height: 15)
+            }
+        }
+        .frame(width: 15, height: 15)
+    }
+
+    private var dayColor: Color {
+        if task.isCompleted { return Palette.done }
+        if task.isOverdue { return Palette.danger }
+        if task.dayLabel == "今天" { return Palette.accent }
+        return Palette.secondary
+    }
+
+    private var timeColor: Color {
+        if task.isOverdue { return Palette.danger }
+        if task.isCompleted { return Palette.done }
+        return Palette.accent
+    }
+
+    private var timeBackground: Color {
+        if task.isOverdue { return Palette.dangerSoft }
+        if task.isCompleted { return Color.clear }
+        return Palette.accentSoft
+    }
+}
+
+struct WeekEmptyView: View {
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "calendar")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+                .frame(width: 34, height: 34)
+                .background(Palette.accentSoft, in: Circle())
+            Text("未来 7 天没有安排")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Palette.text)
+            Text("好好休息，或点开「任务」加一条")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct WeekSmallWidgetView: View {
+    let model: WeekModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text("一周")
+                    .font(.system(size: 12.5, weight: .heavy))
+                    .foregroundStyle(Palette.text)
+                Text(model.dateRangeText)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                if model.isStale {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.danger)
+                }
+            }
+            if model.rows.isEmpty {
+                Spacer(minLength: 0)
+                Text("未来 7 天\n没安排")
+                    .font(.system(size: 19, weight: .heavy))
+                    .foregroundStyle(Palette.text)
+                    .lineSpacing(1)
+                Text("好好休息 🎉")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                Spacer(minLength: 0)
+            } else {
+                if model.pendingCount == 0 {
+                    Text("全部完成")
+                        .font(.system(size: 23, weight: .heavy))
+                        .foregroundStyle(Palette.accent)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text("\(model.pendingCount)")
+                            .font(.system(size: 32, weight: .heavy, design: .rounded))
+                            .foregroundStyle(Palette.text)
+                        Text("项待办")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if model.completedCount > 0 {
+                    Text("已完成 \(model.completedCount) 项")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Palette.secondary)
+                }
+                Spacer(minLength: 0)
+                if let next = model.nextPending {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(next.dayLabel == "逾期" ? "待处理" : "下一项")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(next.isOverdue ? Palette.danger : Palette.secondary)
+                        Text(next.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(2)
+                        if !next.timeLabel.isEmpty {
+                            Text("\(next.dayLabel) \(next.dayDateLabel) · \(next.timeLabel)")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(next.isOverdue ? Palette.danger : Palette.accent)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                    }
+                } else {
+                    Text("这 7 天的任务都完成啦 🎉")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(12)
+    }
+}
+
+struct WeekMediumWidgetView: View {
+    let model: WeekModel
+
+    private var visibleTasks: [WeekTaskRow] { Array(model.rows.prefix(3)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            WeekHeaderView(model: model)
+            if model.rows.isEmpty {
+                WeekEmptyView()
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(visibleTasks) { task in
+                        WeekTaskRowView(task: task)
+                    }
+                }
+                Spacer(minLength: 0)
+                if model.rows.count > visibleTasks.count {
+                    Text("还有 \(model.rows.count - visibleTasks.count) 项 · 打开查看全部")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Palette.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(14)
+    }
+}
+
+struct WeekLargeWidgetView: View {
+    let model: WeekModel
+
+    private var visibleTasks: [WeekTaskRow] { Array(model.rows.prefix(8)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            WeekHeaderView(model: model, titleSize: 16, dateSize: 12.5)
+            if model.rows.isEmpty {
+                WeekEmptyView()
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(visibleTasks) { task in
+                        WeekTaskRowView(task: task, titleSize: 14, timeSize: 11)
+                    }
+                }
+                Spacer(minLength: 0)
+                Text(footerText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(16)
+    }
+
+    private var footerText: String {
+        let more = max(0, model.rows.count - visibleTasks.count)
+        if more > 0 { return "还有 \(more) 项 · 点击打开「任务」查看全部" }
+        if model.pendingCount == 0 { return "这 7 天的任务全部完成 🎉" }
+        if model.overdueCount > 0 { return "共 \(model.rows.count) 项 · 含逾期 \(model.overdueCount) 项 · 点击打开「任务」" }
+        return "共 \(model.rows.count) 项 · 今天起 7 天 · 点击打开「任务」"
+    }
+}
+
+struct TaskWeekEntryView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: TaskEntry
+
+    var body: some View {
+        Group {
+            if let error = entry.errorMessage {
+                WidgetErrorView(message: error)
+            } else {
+                content
+            }
+        }
+        .widgetURL(URL(string: "taskreminder://week"))
+        .containerBackground(for: .widget) {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.965, green: 0.975, blue: 1.0),
+                    Color(red: 0.935, green: 0.95, blue: 0.99)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        let model = WeekModel(entry: entry)
+        switch family {
+        case .systemSmall:
+            WeekSmallWidgetView(model: model)
+        case .systemLarge:
+            WeekLargeWidgetView(model: model)
+        default:
+            WeekMediumWidgetView(model: model)
+        }
+    }
+}
+
 @main
+struct TaskWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        TaskTodayWidget()
+        TaskWeekWidget()
+    }
+}
+
 struct TaskTodayWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: widgetKindName, provider: TaskTimelineProvider()) { entry in
@@ -676,6 +1246,18 @@ struct TaskTodayWidget: Widget {
         }
         .configurationDisplayName("今日任务")
         .description("显示今天的任务清单、截止时间和完成状态")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .contentMarginsDisabled()
+    }
+}
+
+struct TaskWeekWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: weekWidgetKindName, provider: WeekTimelineProvider()) { entry in
+            TaskWeekEntryView(entry: entry)
+        }
+        .configurationDisplayName("一周任务")
+        .description("显示今天起 7 天的任务：日期、截止时间和完成状态")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }
