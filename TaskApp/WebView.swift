@@ -1,0 +1,363 @@
+import SwiftUI
+import WebKit
+import Combine
+
+private let appHost = "tasks.suixietai.dpdns.org"
+
+final class WebViewModel: ObservableObject {
+    @Published var isLoading = true
+    @Published var loadError: String?
+    weak var webView: WKWebView?
+    private var hasStartedLoad = false
+
+    func attach(_ webView: WKWebView) {
+        self.webView = webView
+    }
+
+    func loadInitialIfNeeded() {
+        guard !hasStartedLoad else { return }
+        hasStartedLoad = true
+        load(path: "/")
+    }
+
+    func load(path: String) {
+        guard let webView = webView else { return }
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        guard let url = URL(string: "https://" + appHost + normalized) else { return }
+        loadError = nil
+        isLoading = true
+        webView.load(URLRequest(url: url))
+    }
+
+    func retry() {
+        if let webView = webView, webView.url != nil {
+            loadError = nil
+            isLoading = true
+            webView.reload()
+        } else {
+            load(path: "/")
+        }
+    }
+}
+
+struct RootView: View {
+    @StateObject private var model = WebViewModel()
+
+    var body: some View {
+        ZStack {
+            Color("LaunchBackground")
+                .ignoresSafeArea()
+
+            WebViewContainer(model: model)
+                .ignoresSafeArea()
+
+            if model.isLoading && model.loadError == nil {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.secondary)
+            }
+
+            if let message = model.loadError {
+                VStack(spacing: 14) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("暂时连不上任务服务")
+                        .font(.headline)
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        model.retry()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.headline)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .padding(28)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .tmOpenURL)) { note in
+            if let path = note.userInfo?["url"] as? String {
+                model.load(path: path)
+            }
+        }
+    }
+}
+
+struct WebViewContainer: UIViewRepresentable {
+    @ObservedObject var model: WebViewModel
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.allowsInlineMediaPlayback = true
+
+        let controller = config.userContentController
+        controller.addUserScript(
+            WKUserScript(source: Self.nativeBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+        controller.add(WeakScriptMessageHandler(delegate: context.coordinator), name: "tmNative")
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.alwaysBounceVertical = true
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+
+        if #available(iOS 16.4, *) {
+            webView.isInspectable = true
+        }
+
+        let refresh = UIRefreshControl()
+        refresh.tintColor = UIColor.secondaryLabel
+        refresh.addTarget(context.coordinator, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
+        webView.scrollView.refreshControl = refresh
+
+        context.coordinator.webView = webView
+        model.attach(webView)
+        DispatchQueue.main.async {
+            model.loadInitialIfNeeded()
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        let model: WebViewModel
+        weak var webView: WKWebView?
+
+        init(model: WebViewModel) {
+            self.model = model
+        }
+
+        @objc func handleRefresh(_ sender: UIRefreshControl) {
+            webView?.reload()
+        }
+
+        // MARK: - WKNavigationDelegate
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            model.isLoading = true
+            model.loadError = nil
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            model.isLoading = false
+            model.loadError = nil
+            webView.scrollView.refreshControl?.endRefreshing()
+            Task { await NotificationManager.shared.syncFromServer(force: false) }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleLoadFailure(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            handleLoadFailure(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            webView.reload()
+        }
+
+        private func handleLoadFailure(_ error: Error) {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                return
+            }
+            webView?.scrollView.refreshControl?.endRefreshing()
+            model.isLoading = false
+            model.loadError = nsError.localizedDescription
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            if let scheme = url.scheme?.lowercased(), scheme != "http" && scheme != "https" {
+                decisionHandler(.allow)
+                return
+            }
+            if let host = url.host?.lowercased(), host == appHost {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        // MARK: - WKUIDelegate（网页里的 alert / confirm 要弹原生对话框）
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler() })
+            Self.topViewController()?.present(alert, animated: true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+            alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+            Self.topViewController()?.present(alert, animated: true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                if let host = url.host?.lowercased(), host == appHost {
+                    webView.load(navigationAction.request)
+                } else {
+                    UIApplication.shared.open(url)
+                }
+            }
+            return nil
+        }
+
+        private static func topViewController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+                ?? scenes.flatMap { $0.windows }.first
+            var top = window?.rootViewController
+            while let presented = top?.presentedViewController {
+                top = presented
+            }
+            return top
+        }
+
+        // MARK: - WKScriptMessageHandler
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "tmNative" else { return }
+            if let body = message.body as? [String: Any], let type = body["type"] as? String {
+                if type == "dataChanged" {
+                    Task { await NotificationManager.shared.scheduleSync() }
+                }
+            }
+        }
+    }
+
+    static let nativeBridgeJS = #"""
+    (function () {
+      window.__TM_NATIVE_APP__ = true;
+
+      function post(type) {
+        try {
+          window.webkit.messageHandlers.tmNative.postMessage({ type: type });
+        } catch (e) {}
+      }
+
+      // 在网页自己的 fetch 之前挂个钩子：任何改动或刷新任务列表后，让原生重排本地提醒
+      var origFetch = window.fetch ? window.fetch.bind(window) : null;
+      if (origFetch) {
+        window.fetch = function (input, init) {
+          var url = '';
+          var method = 'GET';
+          try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+          try { method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase(); } catch (e) {}
+          return origFetch(input, init).then(function (res) {
+            try {
+              if (url.indexOf('/api/') !== -1 && (method !== 'GET' || url.indexOf('/api/tasks') !== -1)) {
+                post('dataChanged');
+              }
+            } catch (e) {}
+            return res;
+          });
+        };
+      }
+
+      function installNativeStyle() {
+        if (document.getElementById('tm-native-style')) return;
+        var style = document.createElement('style');
+        style.id = 'tm-native-style';
+        // 原生 App 的通知由 iOS 本地通知负责，隐藏网页里「本设备推送」相关的提示
+        style.textContent = '#notifyBanner{display:none!important;}';
+        var head = document.head || document.documentElement;
+        if (head) head.appendChild(style);
+      }
+
+      function hideWebPushCard() {
+        var el = document.getElementById('notifyStatusText');
+        if (el) {
+          var card = el.closest ? el.closest('section') : null;
+          if (card) card.style.display = 'none';
+        }
+        var guide = document.getElementById('installGuide');
+        if (guide) guide.style.display = 'none';
+      }
+
+      function bootNativeUI() {
+        installNativeStyle();
+        hideWebPushCard();
+        if (!window.__tmNativeObserver && window.MutationObserver && document.documentElement) {
+          window.__tmNativeObserver = new MutationObserver(function () {
+            installNativeStyle();
+            hideWebPushCard();
+          });
+          window.__tmNativeObserver.observe(document.documentElement, { childList: true, subtree: true });
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootNativeUI);
+      } else {
+        bootNativeUI();
+      }
+      window.tmNativeRefresh = function () { post('dataChanged'); };
+    })();
+    """#
+}
+
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
