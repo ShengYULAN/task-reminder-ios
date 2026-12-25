@@ -1,0 +1,682 @@
+import WidgetKit
+import SwiftUI
+import Foundation
+
+// 和主 App 共用同一个线上任务服务（数据来自 /api/tasks 和 /api/settings）
+private let appBaseURL = "https://tasks.suixietai.dpdns.org"
+private let widgetKindName = "TaskTodayWidget"
+
+// MARK: - API 数据模型
+
+struct TaskItem: Codable, Identifiable {
+    let id: String
+    let title: String
+    let notes: String?
+    let dueAt: Double?
+    let remindAt: Double?
+    let earlyMinutes: Int?
+    let repeatMinutes: Int?
+    let completed: Bool?
+    let completedAt: Double?
+    let createdAt: Double?
+    let updatedAt: Double?
+}
+
+private struct TasksResponse: Codable {
+    let tasks: [TaskItem]
+}
+
+private struct SettingsResponse: Codable {
+    let timezoneOffsetMinutes: Int?
+}
+
+private struct CachedSnapshot: Codable {
+    let tasks: [TaskItem]
+    let offsetMinutes: Int
+    let savedAt: Double
+}
+
+// MARK: - Timeline Entry
+
+struct TaskEntry: TimelineEntry {
+    let date: Date
+    let tasks: [TaskItem]
+    let offsetMinutes: Int
+    let isStale: Bool
+    let errorMessage: String?
+    let fetchedAt: Date?
+}
+
+extension TaskEntry {
+    static var sample: TaskEntry {
+        let now = Date()
+        let ms = now.timeIntervalSince1970 * 1000.0
+        let hour = 3600.0 * 1000.0
+        let minute = 60.0 * 1000.0
+        let tasks: [TaskItem] = [
+            TaskItem(id: "sample-1", title: "回复客户邮件", notes: nil, dueAt: ms + 45.0 * minute, remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-2", title: "去超市买鸡蛋和牛奶", notes: nil, dueAt: ms + 3.0 * hour, remindAt: ms + 3.0 * hour, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-3", title: "整理今天的会议纪要", notes: nil, dueAt: ms + 5.0 * hour, remindAt: nil, earlyMinutes: nil, repeatMinutes: nil, completed: true, completedAt: ms, createdAt: ms, updatedAt: ms),
+            TaskItem(id: "sample-4", title: "预约下周体检", notes: nil, dueAt: nil, remindAt: ms + 2.0 * hour, earlyMinutes: nil, repeatMinutes: nil, completed: false, completedAt: nil, createdAt: ms, updatedAt: ms)
+        ]
+        return TaskEntry(date: now, tasks: tasks, offsetMinutes: 480, isStale: false, errorMessage: nil, fetchedAt: now)
+    }
+}
+
+// MARK: - 时间和日期工具
+
+private func calendar(for offsetMinutes: Int) -> Calendar {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: offsetMinutes * 60) ?? .current
+    return cal
+}
+
+private func dayStartDate(_ date: Date, offsetMinutes: Int) -> Date {
+    calendar(for: offsetMinutes).startOfDay(for: date)
+}
+
+private func clockText(_ ms: Double, offsetMinutes: Int) -> String {
+    let cal = calendar(for: offsetMinutes)
+    let comps = cal.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: ms / 1000.0))
+    return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+}
+
+private func overdueDateText(_ ms: Double, offsetMinutes: Int) -> String {
+    let cal = calendar(for: offsetMinutes)
+    let comps = cal.dateComponents([.month, .day], from: Date(timeIntervalSince1970: ms / 1000.0))
+    return "逾 \(comps.month ?? 1)/\(comps.day ?? 1)"
+}
+
+private func headerDateText(_ date: Date, offsetMinutes: Int) -> String {
+    let cal = calendar(for: offsetMinutes)
+    let comps = cal.dateComponents([.month, .day, .weekday], from: date)
+    let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+    let idx = max(0, min(6, (comps.weekday ?? 1) - 1))
+    return "\(comps.month ?? 1)月\(comps.day ?? 1)日 \(weekdays[idx])"
+}
+
+private func shortDateText(_ date: Date, offsetMinutes: Int) -> String {
+    let cal = calendar(for: offsetMinutes)
+    let comps = cal.dateComponents([.month, .day, .weekday], from: date)
+    let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+    let idx = max(0, min(6, (comps.weekday ?? 1) - 1))
+    return "\(comps.month ?? 1)/\(comps.day ?? 1) \(weekdays[idx])"
+}
+
+// MARK: - 今日清单筛选（规则与网页端 /api/today 一致）
+
+struct TodayTask: Identifiable {
+    let id: String
+    let title: String
+    let timeLabel: String
+    let isOverdue: Bool
+    let isCompleted: Bool
+}
+
+private func buildTodayTasks(_ tasks: [TaskItem], now: Date, offsetMinutes: Int) -> [TodayTask] {
+    let start = dayStartDate(now, offsetMinutes: offsetMinutes)
+    let end = start.addingTimeInterval(86400)
+    let startMs = start.timeIntervalSince1970 * 1000.0
+    let endMs = end.timeIntervalSince1970 * 1000.0
+
+    func inToday(_ ms: Double?) -> Bool {
+        guard let ms = ms else { return false }
+        if ms <= 0 { return false }
+        return ms >= startMs && ms < endMs
+    }
+
+    // 1. 未完成且已过期（dueAt 在昨天或更早）
+    let active = tasks.filter { $0.completed != true }
+    var overdue: [TaskItem] = []
+    var overdueIds = Set<String>()
+    for task in active {
+        if let due = task.dueAt, due > 0, due < startMs {
+            overdue.append(task)
+            overdueIds.insert(task.id)
+        }
+    }
+
+    // 2. 未完成，dueAt 或 remindAt 落在今天（按设置里的时区偏移算日界）
+    var today: [TaskItem] = []
+    for task in active where !overdueIds.contains(task.id) {
+        if inToday(task.dueAt) || inToday(task.remindAt) {
+            today.append(task)
+        }
+    }
+
+    // 3. 今天计划内已经完成的（置底展示完成状态）
+    var completedToday: [TaskItem] = []
+    for task in tasks where task.completed == true {
+        if inToday(task.dueAt) || inToday(task.remindAt) {
+            completedToday.append(task)
+        }
+    }
+
+    let createdKey: (TaskItem) -> Double = { $0.createdAt ?? 0 }
+    let planKey: (TaskItem) -> Double = { $0.dueAt ?? $0.remindAt ?? Double.greatestFiniteMagnitude }
+    let dueKey: (TaskItem) -> Double = { $0.dueAt ?? Double.greatestFiniteMagnitude }
+
+    overdue.sort { a, b in
+        let ad = dueKey(a)
+        let bd = dueKey(b)
+        if ad != bd { return ad < bd }
+        return createdKey(a) < createdKey(b)
+    }
+    today.sort { a, b in
+        let ap = planKey(a)
+        let bp = planKey(b)
+        if ap != bp { return ap < bp }
+        return createdKey(a) < createdKey(b)
+    }
+    completedToday.sort { a, b in
+        let ap = planKey(a)
+        let bp = planKey(b)
+        if ap != bp { return ap < bp }
+        return createdKey(a) < createdKey(b)
+    }
+
+    func row(for task: TaskItem, overdueFlag: Bool, completedFlag: Bool) -> TodayTask {
+        var label = ""
+        if overdueFlag, let due = task.dueAt {
+            label = overdueDateText(due, offsetMinutes: offsetMinutes)
+        } else if let due = task.dueAt, due > 0 {
+            label = clockText(due, offsetMinutes: offsetMinutes) + " 截止"
+        } else if let remind = task.remindAt, remind > 0 {
+            label = clockText(remind, offsetMinutes: offsetMinutes) + " 提醒"
+        }
+        let trimmed = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TodayTask(
+            id: task.id,
+            title: trimmed.isEmpty ? "未命名任务" : trimmed,
+            timeLabel: label,
+            isOverdue: overdueFlag && !completedFlag,
+            isCompleted: completedFlag
+        )
+    }
+
+    var rows: [TodayTask] = []
+    rows.append(contentsOf: overdue.map { row(for: $0, overdueFlag: true, completedFlag: false) })
+    rows.append(contentsOf: today.map { row(for: $0, overdueFlag: false, completedFlag: false) })
+    rows.append(contentsOf: completedToday.map { row(for: $0, overdueFlag: false, completedFlag: true) })
+    return rows
+}
+
+struct TodayModel {
+    let items: [TodayTask]
+    let pendingCount: Int
+    let completedCount: Int
+    let dateText: String
+    let shortDateLabel: String
+    let isStale: Bool
+
+    init(entry: TaskEntry) {
+        let rows = buildTodayTasks(entry.tasks, now: entry.date, offsetMinutes: entry.offsetMinutes)
+        let doneCount = rows.filter { $0.isCompleted }.count
+        self.items = rows
+        self.completedCount = doneCount
+        self.pendingCount = rows.count - doneCount
+        self.dateText = headerDateText(entry.date, offsetMinutes: entry.offsetMinutes)
+        self.shortDateLabel = shortDateText(entry.date, offsetMinutes: entry.offsetMinutes)
+        self.isStale = entry.isStale
+    }
+
+    var badgeText: String {
+        if items.isEmpty { return "暂无" }
+        if pendingCount == 0 { return "全部完成" }
+        return "\(pendingCount) 项待办"
+    }
+
+    var nextPending: TodayTask? {
+        items.first { !$0.isCompleted }
+    }
+}
+
+// MARK: - 数据加载
+
+enum TaskDataLoader {
+    private static let cacheKey = "tm.widget.cache.v1"
+
+    static func loadEntry() async -> TaskEntry {
+        do {
+            async let tasksRequest = fetchTasks()
+            let offset = (try? await fetchOffset()) ?? 480
+            let tasks = try await tasksRequest
+            saveCache(tasks: tasks, offsetMinutes: offset)
+            let now = Date()
+            return TaskEntry(date: now, tasks: tasks, offsetMinutes: offset, isStale: false, errorMessage: nil, fetchedAt: now)
+        } catch {
+            if let cached = loadCache() {
+                return TaskEntry(
+                    date: Date(),
+                    tasks: cached.tasks,
+                    offsetMinutes: cached.offsetMinutes,
+                    isStale: true,
+                    errorMessage: nil,
+                    fetchedAt: Date(timeIntervalSince1970: cached.savedAt / 1000.0)
+                )
+            }
+            return TaskEntry(date: Date(), tasks: [], offsetMinutes: 480, isStale: true, errorMessage: "暂时连不上任务服务", fetchedAt: nil)
+        }
+    }
+
+    private static func fetchTasks() async throws -> [TaskItem] {
+        let response: TasksResponse = try await fetch("/api/tasks")
+        return response.tasks
+    }
+
+    private static func fetchOffset() async throws -> Int {
+        let response: SettingsResponse = try await fetch("/api/settings")
+        return response.timezoneOffsetMinutes ?? 480
+    }
+
+    private static func fetch<T: Decodable>(_ path: String) async throws -> T {
+        guard let url = URL(string: appBaseURL + path) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func saveCache(tasks: [TaskItem], offsetMinutes: Int) {
+        let snapshot = CachedSnapshot(tasks: tasks, offsetMinutes: offsetMinutes, savedAt: Date().timeIntervalSince1970 * 1000.0)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: cacheKey)
+        }
+    }
+
+    private static func loadCache() -> CachedSnapshot? {
+        guard let data = UserDefaults.standard.data(forKey: cacheKey) else { return nil }
+        return try? JSONDecoder().decode(CachedSnapshot.self, from: data)
+    }
+}
+
+// MARK: - Timeline Provider
+
+struct TaskTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> TaskEntry {
+        TaskEntry.sample
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (TaskEntry) -> Void) {
+        if context.isPreview {
+            completion(TaskEntry.sample)
+            return
+        }
+        Task {
+            let entry = await TaskDataLoader.loadEntry()
+            completion(entry)
+        }
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<TaskEntry>) -> Void) {
+        Task {
+            let base = await TaskDataLoader.loadEntry()
+            var entries: [TaskEntry] = [base]
+            if base.errorMessage == nil {
+                let offset = base.offsetMinutes
+                let now = Date()
+                let nowMs = now.timeIntervalSince1970 * 1000.0
+                let start = dayStartDate(now, offsetMinutes: offset)
+                let end = start.addingTimeInterval(86400)
+                let endMs = end.timeIntervalSince1970 * 1000.0
+                var points: [Double] = []
+                for task in base.tasks where task.completed != true {
+                    if let remind = task.remindAt, remind > nowMs, remind < endMs { points.append(remind) }
+                    if let due = task.dueAt, due > nowMs, due < endMs { points.append(due) }
+                }
+                let unique = Array(Set(points)).sorted().prefix(6)
+                for ms in unique {
+                    // 到点后 1 秒切一条，用 entry.date 重新判断逾期样式
+                    let entryDate = Date(timeIntervalSince1970: ms / 1000.0 + 1.0)
+                    entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
+                }
+                // 过了零点切一条：日期标题自动变成新的一天，清单等下次刷新再更新
+                let nextDay = end.addingTimeInterval(2.0)
+                if nextDay > now {
+                    entries.append(TaskEntry(date: nextDay, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
+                }
+            }
+            entries.sort { $0.date < $1.date }
+            completion(Timeline(entries: entries, policy: .after(Date(timeIntervalSinceNow: 30 * 60))))
+        }
+    }
+}
+
+// MARK: - 配色
+
+private enum Palette {
+    static let text = Color(red: 0.11, green: 0.13, blue: 0.18)
+    static let secondary = Color(red: 0.43, green: 0.47, blue: 0.55)
+    static let accent = Color(red: 0.29, green: 0.44, blue: 1.0)
+    static let accentSoft = Color(red: 0.90, green: 0.94, blue: 1.0)
+    static let danger = Color(red: 0.88, green: 0.25, blue: 0.25)
+    static let dangerSoft = Color(red: 1.0, green: 0.92, blue: 0.92)
+    static let done = Color(red: 0.62, green: 0.66, blue: 0.72)
+}
+
+// MARK: - 小组件界面
+
+struct TaskRowView: View {
+    let task: TodayTask
+    var titleSize: CGFloat = 13.5
+    var timeSize: CGFloat = 10.5
+
+    var body: some View {
+        HStack(spacing: 7) {
+            statusIcon
+            Text(task.title)
+                .font(.system(size: titleSize, weight: task.isCompleted ? .regular : .semibold))
+                .foregroundStyle(task.isCompleted ? Palette.done : Palette.text)
+                .strikethrough(task.isCompleted, color: Palette.done)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !task.timeLabel.isEmpty {
+                Text(task.timeLabel)
+                    .font(.system(size: timeSize, weight: .semibold))
+                    .foregroundStyle(timeColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(timeBackground, in: Capsule())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+        }
+        .frame(minHeight: 20)
+    }
+
+    @ViewBuilder
+    private var statusIcon: some View {
+        ZStack {
+            if task.isCompleted {
+                Circle()
+                    .fill(Palette.accent)
+                    .frame(width: 16, height: 16)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 8, weight: .heavy))
+                    .foregroundStyle(.white)
+            } else {
+                Circle()
+                    .strokeBorder(task.isOverdue ? Palette.danger.opacity(0.75) : Palette.secondary.opacity(0.45), lineWidth: 1.5)
+                    .frame(width: 16, height: 16)
+            }
+        }
+        .frame(width: 16, height: 16)
+    }
+
+    private var timeColor: Color {
+        if task.isOverdue { return Palette.danger }
+        if task.isCompleted { return Palette.done }
+        return Palette.accent
+    }
+
+    private var timeBackground: Color {
+        if task.isOverdue { return Palette.dangerSoft }
+        if task.isCompleted { return Color.clear }
+        return Palette.accentSoft
+    }
+}
+
+struct WidgetHeaderView: View {
+    let model: TodayModel
+    var titleSize: CGFloat = 15
+    var dateSize: CGFloat = 12
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("今天")
+                .font(.system(size: titleSize, weight: .heavy))
+                .foregroundStyle(Palette.text)
+            Text(model.dateText)
+                .font(.system(size: dateSize, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            if model.isStale {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.danger)
+            }
+            Text(model.badgeText)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Palette.accentSoft, in: Capsule())
+                .lineLimit(1)
+        }
+    }
+}
+
+struct WidgetEmptyView: View {
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+                .frame(width: 34, height: 34)
+                .background(Palette.accentSoft, in: Circle())
+            Text("今天没有要做的任务")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Palette.text)
+            Text("好好休息，或点开「任务」加一条")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct WidgetErrorView: View {
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Palette.secondary)
+            Text(message)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Palette.text)
+            Text("连上网络后会自动刷新")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct SmallWidgetView: View {
+    let model: TodayModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text("今天")
+                    .font(.system(size: 12.5, weight: .heavy))
+                    .foregroundStyle(Palette.text)
+                Text(model.shortDateLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if model.isStale {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.danger)
+                }
+            }
+            if model.items.isEmpty {
+                Spacer(minLength: 0)
+                Text("今天没有\n安排")
+                    .font(.system(size: 19, weight: .heavy))
+                    .foregroundStyle(Palette.text)
+                    .lineSpacing(1)
+                Text("好好休息 🎉")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                Spacer(minLength: 0)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(model.pendingCount)")
+                        .font(.system(size: 32, weight: .heavy, design: .rounded))
+                        .foregroundStyle(model.pendingCount == 0 ? Palette.accent : Palette.text)
+                    Text(model.pendingCount == 0 ? "全部完成" : "项待办")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.text)
+                    Spacer(minLength: 0)
+                }
+                if model.completedCount > 0 {
+                    Text("已完成 \(model.completedCount) 项")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Palette.secondary)
+                }
+                Spacer(minLength: 0)
+                if let next = model.nextPending {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("下一项")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Palette.secondary)
+                        Text(next.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(2)
+                        if !next.timeLabel.isEmpty {
+                            Text(next.timeLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(next.isOverdue ? Palette.danger : Palette.accent)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    Text("今天的任务都完成啦 🎉")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(12)
+    }
+}
+
+struct MediumWidgetView: View {
+    let model: TodayModel
+
+    private var visibleTasks: [TodayTask] { Array(model.items.prefix(3)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            WidgetHeaderView(model: model)
+            if model.items.isEmpty {
+                WidgetEmptyView()
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(visibleTasks) { task in
+                        TaskRowView(task: task)
+                    }
+                }
+                Spacer(minLength: 0)
+                if model.items.count > visibleTasks.count {
+                    Text("还有 \(model.items.count - visibleTasks.count) 项 · 打开查看全部")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Palette.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(14)
+    }
+}
+
+struct LargeWidgetView: View {
+    let model: TodayModel
+
+    private var visibleTasks: [TodayTask] { Array(model.items.prefix(8)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            WidgetHeaderView(model: model, titleSize: 16, dateSize: 12.5)
+            if model.items.isEmpty {
+                WidgetEmptyView()
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(visibleTasks) { task in
+                        TaskRowView(task: task, titleSize: 14.5, timeSize: 11)
+                    }
+                }
+                Spacer(minLength: 0)
+                Text(footerText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(16)
+    }
+
+    private var footerText: String {
+        let more = max(0, model.items.count - visibleTasks.count)
+        if more > 0 { return "还有 \(more) 项 · 打开「任务」查看全部" }
+        if model.pendingCount == 0 { return "今天的任务全部完成 🎉" }
+        return "共 \(model.items.count) 项 · 点击打开「任务」"
+    }
+}
+
+struct TaskWidgetEntryView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: TaskEntry
+
+    var body: some View {
+        Group {
+            if let error = entry.errorMessage {
+                WidgetErrorView(message: error)
+            } else {
+                content
+            }
+        }
+        .widgetURL(URL(string: "taskreminder://today"))
+        .containerBackground(for: .widget) {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.965, green: 0.975, blue: 1.0),
+                    Color(red: 0.935, green: 0.95, blue: 0.99)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        let model = TodayModel(entry: entry)
+        switch family {
+        case .systemSmall:
+            SmallWidgetView(model: model)
+        case .systemLarge:
+            LargeWidgetView(model: model)
+        default:
+            MediumWidgetView(model: model)
+        }
+    }
+}
+
+@main
+struct TaskTodayWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: widgetKindName, provider: TaskTimelineProvider()) { entry in
+            TaskWidgetEntryView(entry: entry)
+        }
+        .configurationDisplayName("今日任务")
+        .description("显示今天的任务清单、截止时间和完成状态")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .contentMarginsDisabled()
+    }
+}
