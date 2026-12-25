@@ -16,7 +16,7 @@ struct TaskApp: App {
             switch phase {
             case .active:
                 // 回到前台时顺便和服务器对一下任务，重排本地提醒并刷新桌面小组件
-                WidgetCenter.shared.reloadTimelines(ofKind: "TaskTodayWidget")
+                WidgetCenter.shared.reloadAllTimelines()
                 Task { await NotificationManager.shared.syncFromServer(force: false) }
             case .background:
                 appDelegate.scheduleAppRefresh()
