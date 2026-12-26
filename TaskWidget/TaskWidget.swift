@@ -8,7 +8,7 @@ private let appBaseURL = "https://tasks.suixietai.dpdns.org"
 private let widgetKindName = "TaskTodayWidget"
 private let weekWidgetKindName = "TaskWeekWidget"
 
-// MARK: - 显示时间范围（点小组件左上角的时间标题可切换：一天 / 三天 / 一周 / 30天）
+// MARK: - 显示时间范围（点小组件左上角的时间标题可切换：今天 / 三天 / 一周 / 30天）
 
 enum WeekRangeOption: Int, CaseIterable, Hashable {
     case oneDay = 1
@@ -18,7 +18,7 @@ enum WeekRangeOption: Int, CaseIterable, Hashable {
 
     var title: String {
         switch self {
-        case .oneDay: return "一天"
+        case .oneDay: return "今天"
         case .threeDays: return "三天"
         case .week: return "一周"
         case .month: return "30天"
@@ -29,6 +29,8 @@ enum WeekRangeOption: Int, CaseIterable, Hashable {
 enum WeekRangeSettings {
     private static let daysKey = "tm.widget.week.rangeDays"
     private static let pickerOpenKey = "tm.widget.week.pickerOpen"
+    private static let fastReloadKey = "tm.widget.week.fastReloadUntil"
+    private static let fastReloadWindow: TimeInterval = 8
 
     static var selected: WeekRangeOption {
         get {
@@ -51,6 +53,23 @@ enum WeekRangeSettings {
         selected = range
         isPickerOpen = false
     }
+
+    // 小组件里的点按交互只需要改展示状态，先给一个很短的标记，
+    // 让 timeline provider 直接用本地缓存立刻重绘，不再等网络请求。
+    static func markFastReload() {
+        let until = Date().timeIntervalSince1970 + fastReloadWindow
+        UserDefaults.standard.set(until, forKey: fastReloadKey)
+    }
+
+    static var shouldUseCachedEntry: Bool {
+        let until = UserDefaults.standard.double(forKey: fastReloadKey)
+        guard until > 0 else { return false }
+        if Date().timeIntervalSince1970 <= until {
+            return true
+        }
+        UserDefaults.standard.removeObject(forKey: fastReloadKey)
+        return false
+    }
 }
 
 // MARK: - 小组件交互（点「一周 ⌄」展开时间范围选项，再点一个选项立刻切换）
@@ -62,6 +81,7 @@ struct ToggleWeekRangePickerIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         WeekRangeSettings.isPickerOpen.toggle()
+        WeekRangeSettings.markFastReload()
         WidgetCenter.shared.reloadTimelines(ofKind: weekWidgetKindName)
         return .result()
     }
@@ -69,7 +89,7 @@ struct ToggleWeekRangePickerIntent: AppIntent {
 
 struct SelectWeekRangeIntent: AppIntent {
     static var title: LocalizedStringResource = "切换显示的时间范围"
-    static var description = IntentDescription("在一天、三天、一周和 30 天之间切换小组件显示范围")
+    static var description = IntentDescription("在今天、三天、一周和 30 天之间切换小组件显示范围")
     static var openAppWhenRun: Bool { false }
 
     @Parameter(title: "显示天数")
@@ -83,6 +103,7 @@ struct SelectWeekRangeIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         WeekRangeSettings.apply(WeekRangeOption(rawValue: days) ?? .week)
+        WeekRangeSettings.markFastReload()
         WidgetCenter.shared.reloadTimelines(ofKind: weekWidgetKindName)
         return .result()
     }
@@ -363,6 +384,18 @@ enum TaskDataLoader {
             }
             return TaskEntry(date: Date(), tasks: [], offsetMinutes: 480, isStale: true, errorMessage: "暂时连不上任务服务", fetchedAt: nil)
         }
+    }
+
+    static func loadCachedEntry() -> TaskEntry? {
+        guard let cached = loadCache() else { return nil }
+        return TaskEntry(
+            date: Date(),
+            tasks: cached.tasks,
+            offsetMinutes: cached.offsetMinutes,
+            isStale: false,
+            errorMessage: nil,
+            fetchedAt: Date(timeIntervalSince1970: cached.savedAt / 1000.0)
+        )
     }
 
     private static func fetchTasks() async throws -> [TaskItem] {
@@ -986,41 +1019,52 @@ struct WeekTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<TaskEntry>) -> Void) {
+        // 点小组件里的时间标题或时间范围按钮时，先用本地缓存同步返回一条时间线，
+        // 让界面立刻响应；下一次 timeline 刷新再走网络核对数据。
+        if WeekRangeSettings.shouldUseCachedEntry,
+           let cached = TaskDataLoader.loadCachedEntry() {
+            completion(makeTimeline(from: cached, refreshAfter: 60))
+            return
+        }
         Task {
             let base = await TaskDataLoader.loadEntry()
-            var entries: [TaskEntry] = [base]
-            if base.errorMessage == nil {
-                let offset = base.offsetMinutes
-                let cal = calendar(for: offset)
-                let now = Date()
-                let nowMs = now.timeIntervalSince1970 * 1000.0
-                let start = dayStartDate(now, offsetMinutes: offset)
-                let rangeDays = WeekRangeSettings.selectedDays
-                let end = cal.date(byAdding: .day, value: rangeDays, to: start) ?? start.addingTimeInterval(Double(rangeDays) * 86400)
-                let endMs = end.timeIntervalSince1970 * 1000.0
-                var points: [Double] = []
-                for task in base.tasks where task.completed != true {
-                    if let remind = task.remindAt, remind > nowMs, remind < endMs { points.append(remind) }
-                    if let due = task.dueAt, due > nowMs, due < endMs { points.append(due) }
-                }
-                let unique = Array(Set(points)).sorted().prefix(10)
-                for ms in unique {
-                    let entryDate = Date(timeIntervalSince1970: ms / 1000.0 + 1.0)
-                    entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
-                }
-                // 每天零点切一条，让「今天/明天」和时间窗口跟着日期往后滚
-                for dayOffset in 1...max(1, rangeDays) {
-                    if let midnight = cal.date(byAdding: .day, value: dayOffset, to: start) {
-                        let entryDate = midnight.addingTimeInterval(2.0)
-                        if entryDate > now {
-                            entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
-                        }
+            completion(makeTimeline(from: base, refreshAfter: 30 * 60))
+        }
+    }
+
+    private func makeTimeline(from base: TaskEntry, refreshAfter: TimeInterval) -> Timeline<TaskEntry> {
+        var entries: [TaskEntry] = [base]
+        if base.errorMessage == nil {
+            let offset = base.offsetMinutes
+            let cal = calendar(for: offset)
+            let now = Date()
+            let nowMs = now.timeIntervalSince1970 * 1000.0
+            let start = dayStartDate(now, offsetMinutes: offset)
+            let rangeDays = WeekRangeSettings.selectedDays
+            let end = cal.date(byAdding: .day, value: rangeDays, to: start) ?? start.addingTimeInterval(Double(rangeDays) * 86400)
+            let endMs = end.timeIntervalSince1970 * 1000.0
+            var points: [Double] = []
+            for task in base.tasks where task.completed != true {
+                if let remind = task.remindAt, remind > nowMs, remind < endMs { points.append(remind) }
+                if let due = task.dueAt, due > nowMs, due < endMs { points.append(due) }
+            }
+            let unique = Array(Set(points)).sorted().prefix(10)
+            for ms in unique {
+                let entryDate = Date(timeIntervalSince1970: ms / 1000.0 + 1.0)
+                entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
+            }
+            // 每天零点切一条，让「今天/明天」和时间窗口跟着日期往后滚
+            for dayOffset in 1...max(1, rangeDays) {
+                if let midnight = cal.date(byAdding: .day, value: dayOffset, to: start) {
+                    let entryDate = midnight.addingTimeInterval(2.0)
+                    if entryDate > now {
+                        entries.append(TaskEntry(date: entryDate, tasks: base.tasks, offsetMinutes: offset, isStale: base.isStale, errorMessage: nil, fetchedAt: base.fetchedAt))
                     }
                 }
             }
-            entries.sort { $0.date < $1.date }
-            completion(Timeline(entries: entries, policy: .after(Date(timeIntervalSinceNow: 30 * 60))))
         }
+        entries.sort { $0.date < $1.date }
+        return Timeline(entries: entries, policy: .after(Date(timeIntervalSinceNow: refreshAfter)))
     }
 }
 
@@ -1473,7 +1517,7 @@ struct TaskWeekWidget: Widget {
             TaskWeekEntryView(entry: entry)
         }
         .configurationDisplayName("一周任务")
-        .description("默认显示今天起 7 天；点左上角时间可切换一天、三天、一周或 30 天")
+        .description("默认显示今天起 7 天；点左上角时间可切换今天、三天、一周或 30 天")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }
