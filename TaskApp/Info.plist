@@ -65,5 +65,9 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>WKAppBoundDomains</key>
+	<array>
+		<string>tasks.suixietai.dpdns.org</string>
+	</array>
 </dict>
 </plist>

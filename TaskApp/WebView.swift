@@ -126,6 +126,9 @@ struct WebViewContainer: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.allowsInlineMediaPlayback = true
+        // WKWebView 只有在 App-Bound Domains 模式下才暴露 Service Worker。
+        // 配合 Info.plist 的 WKAppBoundDomains，网页外壳才能走 sw.js 的缓存优先策略。
+        config.limitsNavigationsToAppBoundDomains = true
 
         let controller = config.userContentController
         controller.addUserScript(
@@ -179,6 +182,11 @@ struct WebViewContainer: UIViewRepresentable {
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             model.isLoading = true
             model.loadError = nil
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            // 内容一开始到达就收起居中的原生转圈，不要等全部资源加载完（冷启动时看起来像卡在加载中）
+            model.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
