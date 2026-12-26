@@ -7,7 +7,6 @@ import AppIntents
 private let appBaseURL = "https://tasks.suixietai.dpdns.org"
 private let widgetKindName = "TaskTodayWidget"
 private let weekWidgetKindName = "TaskWeekWidget"
-private let quickAddWidgetKindName = "TaskQuickAddWidget"
 
 // MARK: - 显示时间范围（点小组件左上角的时间标题可切换：今天 / 三天 / 一周 / 30天）
 
@@ -1009,7 +1008,9 @@ struct WeekTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (TaskEntry) -> Void) {
-        if context.isPreview {
+        if context.isPreview
+            || context.family == .accessoryCircular
+            || context.family == .accessoryRectangular {
             completion(TaskEntry.sampleWeek)
             return
         }
@@ -1020,6 +1021,11 @@ struct WeekTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<TaskEntry>) -> Void) {
+        // 锁屏只显示固定的快速新建入口，不需要拉任务数据或定时刷新。
+        if context.family == .accessoryCircular || context.family == .accessoryRectangular {
+            completion(Timeline(entries: [TaskEntry.sampleWeek], policy: .never))
+            return
+        }
         // 点小组件里的时间标题或时间范围按钮时，先用本地缓存同步返回一条时间线，
         // 让界面立刻响应；下一次 timeline 刷新再走网络核对数据。
         if WeekRangeSettings.shouldUseCachedEntry,
@@ -1494,24 +1500,6 @@ struct TaskWeekEntryView: View {
 
 // MARK: - 锁屏快速新建任务
 
-struct QuickAddEntry: TimelineEntry {
-    let date: Date
-}
-
-struct QuickAddTimelineProvider: TimelineProvider {
-    func placeholder(in context: Context) -> QuickAddEntry {
-        QuickAddEntry(date: Date())
-    }
-
-    func getSnapshot(in context: Context, completion: @escaping (QuickAddEntry) -> Void) {
-        completion(QuickAddEntry(date: Date()))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<QuickAddEntry>) -> Void) {
-        completion(Timeline(entries: [QuickAddEntry(date: Date())], policy: .never))
-    }
-}
-
 struct QuickAddWidgetView: View {
     @Environment(\.widgetFamily) private var family
 
@@ -1560,14 +1548,19 @@ struct QuickAddWidgetView: View {
     }
 }
 
-struct TaskQuickAddWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: quickAddWidgetKindName, provider: QuickAddTimelineProvider()) { _ in
+// 复用现有的 TaskWeekWidget kind：桌面尺寸显示一周任务，锁屏尺寸显示快速新建入口。
+// 不再新增独立 Widget kind，避免系统锁屏小组件列表缓存不刷新导致找不到入口。
+struct TaskWeekOrQuickAddEntryView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: TaskEntry
+
+    var body: some View {
+        switch family {
+        case .accessoryCircular, .accessoryRectangular:
             QuickAddWidgetView()
+        default:
+            TaskWeekEntryView(entry: entry)
         }
-        .configurationDisplayName("快速新建任务")
-        .description("锁屏上点一下 + 号，直接打开输入框记一条任务")
-        .supportedFamilies([.accessoryCircular, .accessoryRectangular])
     }
 }
 
@@ -1575,7 +1568,6 @@ struct TaskQuickAddWidget: Widget {
 struct TaskWidgetsBundle: WidgetBundle {
     var body: some Widget {
         TaskWeekWidget()
-        TaskQuickAddWidget()
     }
 }
 
@@ -1594,11 +1586,14 @@ struct TaskTodayWidget: Widget {
 struct TaskWeekWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: weekWidgetKindName, provider: WeekTimelineProvider()) { entry in
-            TaskWeekEntryView(entry: entry)
+            TaskWeekOrQuickAddEntryView(entry: entry)
         }
-        .configurationDisplayName("一周任务")
-        .description("默认显示今天起 7 天；点左上角时间可切换今天、三天、一周或 30 天")
-        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .configurationDisplayName("任务")
+        .description("桌面显示一周任务；锁屏显示圆形 + 和矩形「新建任务」入口")
+        .supportedFamilies([
+            .systemSmall, .systemMedium, .systemLarge,
+            .accessoryCircular, .accessoryRectangular
+        ])
         .contentMarginsDisabled()
     }
 }
