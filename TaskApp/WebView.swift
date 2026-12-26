@@ -52,10 +52,24 @@ final class WebViewModel: ObservableObject {
             load(path: "/")
         }
     }
+
+    /// 原生快速输入页创建任务后，让已经加载好的网页立刻重新拉一次任务列表
+    func refreshAfterQuickAdd() {
+        guard let webView = webView else { return }
+        let js = """
+        (function () {
+          try { window.dispatchEvent(new Event('focus')); } catch (e) {}
+          try { document.dispatchEvent(new Event('visibilitychange')); } catch (e) {}
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
 }
 
 struct RootView: View {
     @StateObject private var model = WebViewModel()
+    @State private var showQuickAdd = false
+    @State private var quickAddToast: String?
 
     var body: some View {
         ZStack {
@@ -96,6 +110,32 @@ struct RootView: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .padding(28)
             }
+
+            if let toast = quickAddToast {
+                VStack {
+                    Text(toast)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
+                        .padding(.horizontal, 28)
+                        .padding(.top, 10)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .task(id: toast) {
+                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                    if Task.isCancelled { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        quickAddToast = nil
+                    }
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tmOpenURL)) { note in
             if let path = note.userInfo?["url"] as? String {
@@ -103,13 +143,28 @@ struct RootView: View {
             }
         }
         .onOpenURL { url in
-            if url.scheme?.lowercased() == "taskreminder" {
-                if url.host?.lowercased() == "week" {
-                    // 一周任务小组件：打开 App 的「未完成」页（按截止/提醒时间排序，能看到整周任务）
-                    model.load(path: "/", tab: "open")
-                } else {
-                    model.load(path: "/?view=today")
+            guard url.scheme?.lowercased() == "taskreminder" else { return }
+            let destination = url.host?.lowercased() ?? ""
+            if destination == "quick-add" {
+                // 锁屏「快速新建」小组件：直接弹原生输入页，不等网页加载
+                showQuickAdd = true
+                return
+            }
+            if destination == "week" {
+                // 一周任务小组件：打开 App 的「未完成」页（按截止/提醒时间排序，能看到整周任务）
+                model.load(path: "/", tab: "open")
+            } else {
+                model.load(path: "/?view=today")
+            }
+        }
+        .fullScreenCover(isPresented: $showQuickAdd) {
+            QuickAddView { message in
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    quickAddToast = message
                 }
+                model.refreshAfterQuickAdd()
+                WidgetCenter.shared.reloadAllTimelines()
+                Task { await NotificationManager.shared.syncFromServer(force: true) }
             }
         }
     }

@@ -6,6 +6,7 @@
 - **本地通知提醒**：启动后自动向服务器同步任务，按「提前提醒 / 到点提醒 / 重复提醒」排进 iOS 本地通知；锁屏、App 被划掉后也会响
 - **每日早间汇总**：按服务端设置里的每日汇总时间（`summaryTime`，开启状态为 `summaryEnabled`）本地定时提醒
 - **主屏幕小组件**：WidgetKit 提供「一周任务」小组件，默认显示今天起 7 天的任务（日期、标题、截止或提醒时间、完成状态，未完成的按时间排序，已完成置底，逾期置顶标红，离线时显示上次缓存），点左上角的时间标题（如「一周 ⌄」）会在小组件里展开「今天 / 三天 / 一周 / 30天」选项，点一下立刻切换；支持小/中/大三种尺寸，点时间标题以外的地方打开 App 的「未完成」页；不再提供不能切换时间的独立「今日任务」小组件
+- **锁屏快速新建**：锁屏小组件新增「快速新建任务」，同时支持圆形 `+` 和矩形「新建任务」两种样式；点一下通过 `taskreminder://quick-add` 打开 App 的原生快速输入页，不等网页加载，输入框自动弹出键盘；输入一句「明天下午三点交周报」按发送，沿用现有 AI 解析创建任务，随后自动回到清单并刷新网页列表、小组件和本地提醒
 - **原生交互细节**：下拉刷新、断网重试页、网页 `alert/confirm` 转原生弹窗、点通知跳到对应任务或「今天」标签页、后台 App Refresh 定期同步
 - **启动更快**：原生壳开启 App-Bound Domains，让 WKWebView 也能使用 `sw.js` 的缓存优先策略（页面外壳秒开），同时原生 JS 桥缓存上次成功拉到的任务 / 设置并在页面解析阶段先用缓存画出计数，随后在后台向服务器核对最新数据并无感替换，避免杀后台重进时先看到「0 / 0 / 0 + 加载中…」
 - **图标**：沿用任务清单的蓝色打勾图标
@@ -41,6 +42,14 @@ TaskReminder-unsigned-ipa → TaskReminder-unsigned.ipa
 3. 首次打开 App 时允许通知权限；
 4. 如果之前在 Safari 把网页「添加到主屏幕」当 PWA 用，安装原生版后可以删掉原来那个主屏幕图标。
 5. 安装后长按主屏幕空白处 → 左上角「编辑」/「＋」→ 搜索「任务」→ 选择「一周任务」→ 选小/中/大尺寸添加到桌面。
+6. 锁屏快速新建：长按锁屏空白处 → 自定 → 添加小组件 → 搜索「任务」→ 选择「快速新建任务」→ 选圆形或矩形样式；之后在锁屏点一下即可直接进入输入框。
+
+### 锁屏快速新建说明
+
+- 锁屏小组件本身不请求网络，只作为入口，点一下通过 `taskreminder://quick-add` 打开 App 内的原生 `QuickAddView`；
+- 输入页不依赖网页先加载完，App 一打开就弹出输入框和键盘；按键盘「发送」或点「添加任务」后，直接调用现有的 `POST /api/ai/ingest`，由 AI 拆出标题、截止时间和提醒；
+- 创建成功后自动关闭输入页回到清单，并立刻刷新网页任务列表、主屏幕小组件和本地通知；如果 AI 只给了追问或没识别出任务，会留在输入页显示原因，方便修改后重试；
+- 支持的锁屏样式：圆形 `+`（`accessoryCircular`）和矩形「新建任务」（`accessoryRectangular`）。
 
 ### 小组件说明
 
@@ -62,12 +71,13 @@ TaskReminder-unsigned-ipa → TaskReminder-unsigned.ipa
 ```text
 TaskApp/
   TaskApp.swift             SwiftUI 入口 + AppDelegate（通知代理、后台刷新）
-  WebView.swift             WKWebView 壳、下拉刷新、原生弹窗、JS 桥、断网重试页
+  WebView.swift             WKWebView 壳、下拉刷新、原生弹窗、JS 桥、断网重试页、锁屏快捷入口调度
+  QuickAddView.swift        锁屏快速新建的原生输入页（自动聚焦 + 调用 AI 创建任务）
   NotificationManager.swift 拉取任务并排本地通知（提前/到点/重复/每日汇总）
   Info.plist
   Assets.xcassets/          AppIcon 与启动背景色
 TaskWidget/
-  TaskWidget.swift          WidgetKit 主屏幕小组件（一周任务，小/中/大，含时间范围切换 App Intent）
+  TaskWidget.swift          WidgetKit 小组件（主屏幕「一周任务」+ 锁屏「快速新建任务」）
   Info.plist
 TaskApp.xcodeproj/          Xcode 工程
 .github/workflows/build-ipa.yml  macOS 构建 + 打包未签名 IPA

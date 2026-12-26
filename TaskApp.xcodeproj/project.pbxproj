@@ -10,6 +10,7 @@
 		A1B2C3D4E5F6000000000001 /* TaskApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000011 /* TaskApp.swift */; };
 		A1B2C3D4E5F6000000000002 /* WebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000012 /* WebView.swift */; };
 		A1B2C3D4E5F6000000000003 /* NotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000013 /* NotificationManager.swift */; };
+		A1B2C3D4E5F6000000000005 /* QuickAddView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000017 /* QuickAddView.swift */; };
 		A1B2C3D4E5F6000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000014 /* Assets.xcassets */; };
 		A1B2C3D4E5F6000000000101 /* TaskWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000111 /* TaskWidget.swift */; };
 		A1B2C3D4E5F6000000000102 /* TaskWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000000000113 /* TaskWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -43,6 +44,7 @@
 		A1B2C3D4E5F6000000000011 /* TaskApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskApp.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6000000000012 /* WebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6000000000013 /* NotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationManager.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6000000000017 /* QuickAddView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickAddView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6000000000014 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A1B2C3D4E5F6000000000015 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A1B2C3D4E5F6000000000016 /* TaskApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TaskApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -84,6 +86,7 @@
 				A1B2C3D4E5F6000000000011 /* TaskApp.swift */,
 				A1B2C3D4E5F6000000000012 /* WebView.swift */,
 				A1B2C3D4E5F6000000000013 /* NotificationManager.swift */,
+				A1B2C3D4E5F6000000000017 /* QuickAddView.swift */,
 				A1B2C3D4E5F6000000000014 /* Assets.xcassets */,
 				A1B2C3D4E5F6000000000015 /* Info.plist */,
 			);
@@ -211,6 +214,7 @@
 				A1B2C3D4E5F6000000000001 /* TaskApp.swift in Sources */,
 				A1B2C3D4E5F6000000000002 /* WebView.swift in Sources */,
 				A1B2C3D4E5F6000000000003 /* NotificationManager.swift in Sources */,
+				A1B2C3D4E5F6000000000005 /* QuickAddView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

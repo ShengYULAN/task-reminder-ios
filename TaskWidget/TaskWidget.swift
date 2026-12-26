@@ -7,6 +7,7 @@ import AppIntents
 private let appBaseURL = "https://tasks.suixietai.dpdns.org"
 private let widgetKindName = "TaskTodayWidget"
 private let weekWidgetKindName = "TaskWeekWidget"
+private let quickAddWidgetKindName = "TaskQuickAddWidget"
 
 // MARK: - 显示时间范围（点小组件左上角的时间标题可切换：今天 / 三天 / 一周 / 30天）
 
@@ -1491,10 +1492,90 @@ struct TaskWeekEntryView: View {
     }
 }
 
+// MARK: - 锁屏快速新建任务
+
+struct QuickAddEntry: TimelineEntry {
+    let date: Date
+}
+
+struct QuickAddTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> QuickAddEntry {
+        QuickAddEntry(date: Date())
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (QuickAddEntry) -> Void) {
+        completion(QuickAddEntry(date: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<QuickAddEntry>) -> Void) {
+        completion(Timeline(entries: [QuickAddEntry(date: Date())], policy: .never))
+    }
+}
+
+struct QuickAddWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+
+    var body: some View {
+        content
+            .widgetURL(URL(string: "taskreminder://quick-add"))
+            .containerBackground(for: .widget) {
+                switch family {
+                case .accessoryCircular:
+                    AccessoryWidgetBackground()
+                default:
+                    Color.clear
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch family {
+        case .accessoryCircular:
+            Image(systemName: "plus")
+                .font(.system(size: 23, weight: .bold))
+                .widgetAccentable()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .accessoryRectangular:
+            HStack(spacing: 8) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .widgetAccentable()
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("新建任务")
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .widgetAccentable()
+                    Text("点一下，直接说一句")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        default:
+            EmptyView()
+        }
+    }
+}
+
+struct TaskQuickAddWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: quickAddWidgetKindName, provider: QuickAddTimelineProvider()) { _ in
+            QuickAddWidgetView()
+        }
+        .configurationDisplayName("快速新建任务")
+        .description("锁屏上点一下 + 号，直接打开输入框记一条任务")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular])
+    }
+}
+
 @main
 struct TaskWidgetsBundle: WidgetBundle {
     var body: some Widget {
         TaskWeekWidget()
+        TaskQuickAddWidget()
     }
 }
 
