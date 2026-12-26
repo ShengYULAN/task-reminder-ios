@@ -1494,7 +1494,6 @@ struct TaskWeekEntryView: View {
 @main
 struct TaskWidgetsBundle: WidgetBundle {
     var body: some Widget {
-        TaskTodayWidget()
         TaskWeekWidget()
     }
 }
