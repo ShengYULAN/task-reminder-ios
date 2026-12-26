@@ -1500,12 +1500,55 @@ struct TaskWeekEntryView: View {
 
 // MARK: - 锁屏快速新建任务
 
+// 和主 App 桌面图标同款的蓝紫渐变圆角方块 + 白色圆环标志，
+// 中间改成加号，让锁屏入口既能认出是「任务」，又能一眼看出是新建。
+struct QuickAddPlusShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let arm = min(rect.width, rect.height) / 2
+        path.move(to: CGPoint(x: center.x, y: center.y - arm))
+        path.addLine(to: CGPoint(x: center.x, y: center.y + arm))
+        path.move(to: CGPoint(x: center.x - arm, y: center.y))
+        path.addLine(to: CGPoint(x: center.x + arm, y: center.y))
+        return path
+    }
+}
+
+struct QuickAddBrandIcon: View {
+    var body: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            ZStack {
+                RoundedRectangle(cornerRadius: side * 0.24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 79.0 / 255.0, green: 146.0 / 255.0, blue: 1.0),
+                                Color(red: 91.0 / 255.0, green: 92.0 / 255.0, blue: 215.0 / 255.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Circle()
+                    .strokeBorder(Color.white, lineWidth: side * 0.095)
+                    .padding(side * 0.155)
+                QuickAddPlusShape()
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: side * 0.055, lineCap: .round))
+                    .frame(width: side * 0.34, height: side * 0.34)
+            }
+            .frame(width: side, height: side)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
 struct QuickAddWidgetView: View {
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
         content
-            .widgetURL(URL(string: "taskreminder://quick-add"))
             .containerBackground(for: .widget) {
                 switch family {
                 case .accessoryCircular:
@@ -1514,29 +1557,28 @@ struct QuickAddWidgetView: View {
                     Color.clear
                 }
             }
+            // widgetURL 必须挂在最外层，保证点整个小组件都能直接拉起 App
+            .widgetURL(URL(string: "taskreminder://quick-add"))
     }
 
     @ViewBuilder
     private var content: some View {
         switch family {
         case .accessoryCircular:
-            Image(systemName: "plus")
-                .font(.system(size: 23, weight: .bold))
-                .widgetAccentable()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            QuickAddBrandIcon()
+                .padding(3)
         case .accessoryRectangular:
             HStack(spacing: 8) {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .widgetAccentable()
+                QuickAddBrandIcon()
+                    .frame(width: 36, height: 36)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("新建任务")
                         .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .widgetAccentable()
-                    Text("点一下，直接说一句")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
+                    Text("点一下，打开 App 直接说")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.82))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -1589,7 +1631,7 @@ struct TaskWeekWidget: Widget {
             TaskWeekOrQuickAddEntryView(entry: entry)
         }
         .configurationDisplayName("任务")
-        .description("桌面显示一周任务；锁屏显示圆形 + 和矩形「新建任务」入口")
+        .description("桌面显示一周任务；锁屏显示应用标志和「新建任务」入口")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
             .accessoryCircular, .accessoryRectangular
