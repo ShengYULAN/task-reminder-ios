@@ -68,6 +68,7 @@ final class WebViewModel: ObservableObject {
 
 struct RootView: View {
     @StateObject private var model = WebViewModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showQuickAdd = false
     @State private var quickAddToast: String?
 
@@ -137,6 +138,14 @@ struct RootView: View {
                 }
             }
         }
+        .onAppear {
+            presentQuickAddIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                presentQuickAddIfNeeded()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .tmOpenURL)) { note in
             if let path = note.userInfo?["url"] as? String {
                 model.load(path: path)
@@ -166,6 +175,16 @@ struct RootView: View {
                 WidgetCenter.shared.reloadAllTimelines()
                 Task { await NotificationManager.shared.syncFromServer(force: true) }
                 Task { await TaskLiveActivityManager.shared.syncFromServer(force: true) }
+            }
+        }
+    }
+
+    /// 每次打开 App 或从后台回到前台，都直接弹出原生快速记一条页并自动弹键盘。
+    private func presentQuickAddIfNeeded() {
+        guard !showQuickAdd else { return }
+        DispatchQueue.main.async {
+            if !showQuickAdd {
+                showQuickAdd = true
             }
         }
     }
