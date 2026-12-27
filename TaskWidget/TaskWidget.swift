@@ -110,6 +110,27 @@ struct SelectWeekRangeIntent: AppIntent {
     }
 }
 
+// 实时活动「今天 / 一周」切换。这个声明在小组件扩展里只负责让 Button 能编译和显示；
+// LiveActivityIntent 会由系统放到主 App 进程执行，真正逻辑在 TaskApp/LiveActivityManager.swift。
+struct SelectLiveRangeIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "切换实时活动显示范围"
+    static var description = IntentDescription("在「今天」和「一周」之间切换锁屏实时活动显示的任务")
+    static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "显示天数")
+    var days: Int
+
+    init(days: Int) {
+        self.days = days
+    }
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        return .result()
+    }
+}
+
 // MARK: - API 数据模型
 
 struct TaskItem: Codable, Identifiable {
@@ -1663,18 +1684,18 @@ struct TaskLiveActivityWidget: Widget {
                     .foregroundStyle(ActivityPalette.accent)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text("\(context.state.pendingCount) 项待办")
+                    Text("\(context.state.currentTotalCount) 项待办")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.85))
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 3) {
-                        if context.state.rows.isEmpty {
+                        if context.state.currentRows.isEmpty {
                             Text("暂无待办任务")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.82))
                         } else {
-                            ForEach(Array(context.state.rows.prefix(2))) { row in
+                            ForEach(Array(context.state.currentRows.prefix(2))) { row in
                                 HStack(spacing: 5) {
                                     Text(row.timeLabel)
                                         .font(.system(size: 10.5, weight: .semibold))
@@ -1695,7 +1716,7 @@ struct TaskLiveActivityWidget: Widget {
                 Image(systemName: "checklist")
                     .foregroundStyle(ActivityPalette.accent)
             } compactTrailing: {
-                Text("\(context.state.pendingCount)")
+                Text("\(context.state.currentTotalCount)")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(ActivityPalette.accent)
             } minimal: {
@@ -1711,19 +1732,23 @@ struct TaskLiveActivityLockScreenView: View {
     let isStale: Bool
 
     private var visibleRows: [TaskActivityRow] {
-        Array(state.rows.prefix(8))
+        Array(state.currentRows.prefix(8))
     }
 
     private var hiddenCount: Int {
-        max(0, state.pendingCount - visibleRows.count)
+        max(0, state.currentTotalCount - visibleRows.count)
     }
 
     private var statsText: String {
-        var text = "今天\(state.todayPendingCount)·逾期\(state.overdueCount)·完成\(state.completedCount)"
+        var text = "逾期\(state.currentOverdueCount)·完成\(state.completedCount)"
         if hiddenCount > 0 {
             text += "·还有\(hiddenCount)项"
         }
         return text
+    }
+
+    private var emptyText: String {
+        state.selectedRange == .today ? "今天没有要做的任务" : "一周内没有待办任务"
     }
 
     var body: some View {
@@ -1749,26 +1774,22 @@ struct TaskLiveActivityLockScreenView: View {
         .widgetURL(URL(string: "taskreminder://today"))
     }
 
-    // 锁屏高度上限 160pt：把汇总并进标题行，尽量把高度留给任务列表
+    // 锁屏高度上限 160pt：把范围切换、汇总并进标题行，尽量把高度留给任务列表
     private var header: some View {
         HStack(spacing: 4) {
             QuickAddBrandIcon()
                 .frame(width: 16, height: 16)
-            Text("任务清单")
-                .font(.system(size: 12.5, weight: .heavy))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-            Text("待办 \(state.pendingCount)")
-                .font(.system(size: 11, weight: .bold))
+            liveRangeToggle
+            Text("待办 \(state.currentTotalCount)")
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(ActivityPalette.accent)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             Text(statsText)
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 9.3, weight: .medium))
                 .foregroundStyle(.white.opacity(0.7))
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.68)
             Spacer(minLength: 2)
             if isStale {
                 Image(systemName: "wifi.exclamationmark")
@@ -1776,12 +1797,40 @@ struct TaskLiveActivityLockScreenView: View {
                     .foregroundStyle(ActivityPalette.warn)
             }
             Text("更新 \(clockText(state.generatedAt.timeIntervalSince1970 * 1000.0, offsetMinutes: state.offsetMinutes))")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 8.7, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             quickAddLink
         }
+    }
+
+    // 实时活动内的「今天 / 一周」切换：点按只改展示范围，不打开 App。
+    private var liveRangeToggle: some View {
+        HStack(spacing: 0) {
+            liveRangeButton(.today)
+            liveRangeButton(.week)
+        }
+        .padding(1)
+        .background(Color.white.opacity(0.10), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func liveRangeButton(_ option: TaskLiveActivityRange) -> some View {
+        let selected = state.selectedRange == option
+        return Button(intent: SelectLiveRangeIntent(days: option.rawValue)) {
+            Text(option.title)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(selected ? ActivityPalette.background : Color.white.opacity(0.72))
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2.5)
+                .background(selected ? ActivityPalette.accent : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(selected ? "\(option.title)，已选中" : "切换到\(option.title)")
     }
 
     // 实时活动里的「添加任务」入口：点按后直接拉起 App 的原生快速输入页（与锁屏快速新建小组件一致）
@@ -1810,7 +1859,7 @@ struct TaskLiveActivityLockScreenView: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(ActivityPalette.accent)
-            Text(state.completedCount > 0 ? "当前没有待办任务" : "暂无待办任务")
+            Text(emptyText)
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
