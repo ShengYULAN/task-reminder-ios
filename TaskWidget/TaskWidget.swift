@@ -1711,30 +1711,37 @@ struct TaskLiveActivityLockScreenView: View {
     let isStale: Bool
 
     private var visibleRows: [TaskActivityRow] {
-        Array(state.rows.prefix(6))
+        Array(state.rows.prefix(8))
     }
 
     private var hiddenCount: Int {
         max(0, state.pendingCount - visibleRows.count)
     }
 
+    private var statsText: String {
+        var text = "今天\(state.todayPendingCount)·逾期\(state.overdueCount)·完成\(state.completedCount)"
+        if hiddenCount > 0 {
+            text += "·还有\(hiddenCount)项"
+        }
+        return text
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 2.5) {
+        VStack(alignment: .leading, spacing: 1.5) {
             header
-            summary
             if visibleRows.isEmpty {
                 emptyState
             } else {
-                VStack(alignment: .leading, spacing: 1.5) {
+                VStack(alignment: .leading, spacing: 0.3) {
                     ForEach(visibleRows) { row in
                         TaskActivityRowView(row: row)
                     }
                 }
-                .padding(.top, 1)
+                .padding(.top, 0.5)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
         .foregroundStyle(.white)
         .activityBackgroundTint(ActivityPalette.background)
@@ -1742,24 +1749,37 @@ struct TaskLiveActivityLockScreenView: View {
         .widgetURL(URL(string: "taskreminder://today"))
     }
 
+    // 锁屏高度上限 160pt：把汇总并进标题行，尽量把高度留给任务列表
     private var header: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             QuickAddBrandIcon()
-                .frame(width: 17, height: 17)
+                .frame(width: 16, height: 16)
             Text("任务清单")
-                .font(.system(size: 13.5, weight: .heavy))
+                .font(.system(size: 12.5, weight: .heavy))
                 .foregroundStyle(.white)
                 .lineLimit(1)
-            Spacer(minLength: 4)
+                .fixedSize(horizontal: true, vertical: false)
+            Text("待办 \(state.pendingCount)")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(ActivityPalette.accent)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Text(statsText)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.7))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Spacer(minLength: 2)
             if isStale {
                 Image(systemName: "wifi.exclamationmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(ActivityPalette.warn)
             }
             Text("更新 \(clockText(state.generatedAt.timeIntervalSince1970 * 1000.0, offsetMinutes: state.offsetMinutes))")
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             quickAddLink
         }
     }
@@ -1767,40 +1787,22 @@ struct TaskLiveActivityLockScreenView: View {
     // 实时活动里的「添加任务」入口：点按后直接拉起 App 的原生快速输入页（与锁屏快速新建小组件一致）
     private var quickAddLink: some View {
         Link(destination: URL(string: "taskreminder://quick-add")!) {
-            HStack(spacing: 2.5) {
+            HStack(spacing: 2) {
                 Image(systemName: "plus")
-                    .font(.system(size: 9.5, weight: .heavy))
+                    .font(.system(size: 9, weight: .heavy))
                 Text("添加任务")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .lineLimit(1)
             }
             .foregroundStyle(ActivityPalette.background)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3.5)
             .background(ActivityPalette.accent, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("添加任务")
-    }
-
-    private var summary: some View {
-        HStack(spacing: 5) {
-            Text("待办 \(state.pendingCount)")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(ActivityPalette.accent)
-            Text("今天 \(state.todayPendingCount) · 逾期 \(state.overdueCount) · 完成 \(state.completedCount)")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.72))
-            Spacer(minLength: 2)
-            if hiddenCount > 0 {
-                Text("还有 \(hiddenCount) 项")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.55))
-            }
-        }
-        .lineLimit(1)
-        .minimumScaleFactor(0.78)
     }
 
     private var emptyState: some View {
@@ -1822,22 +1824,23 @@ private struct TaskActivityRowView: View {
     let row: TaskActivityRow
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4.5) {
             Image(systemName: "circle")
                 .font(.system(size: 8, weight: .bold))
                 .foregroundStyle(row.isOverdue ? ActivityPalette.warn : Color.white.opacity(0.82))
+                .frame(width: 8)
             Text(row.timeLabel)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(row.isOverdue ? ActivityPalette.warn : Color.white.opacity(0.62))
                 .frame(width: 56, alignment: .leading)
                 .lineLimit(1)
-                .minimumScaleFactor(0.78)
+                .minimumScaleFactor(0.75)
             Text(row.title)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .frame(height: 15)
+        .frame(height: 14.3)
     }
 }
