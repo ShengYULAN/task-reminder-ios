@@ -1760,7 +1760,28 @@ struct TaskLiveActivityLockScreenView: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1)
+            quickAddLink
         }
+    }
+
+    // 实时活动里的「添加任务」入口：点按后直接拉起 App 的原生快速输入页（与锁屏快速新建小组件一致）
+    private var quickAddLink: some View {
+        Link(destination: URL(string: "taskreminder://quick-add")!) {
+            HStack(spacing: 2.5) {
+                Image(systemName: "plus")
+                    .font(.system(size: 9.5, weight: .heavy))
+                Text("添加任务")
+                    .font(.system(size: 11, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(ActivityPalette.background)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(ActivityPalette.accent, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("添加任务")
     }
 
     private var summary: some View {
