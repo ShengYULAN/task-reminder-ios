@@ -65,6 +65,8 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>WKAppBoundDomains</key>
 	<array>
 		<string>tasks.suixietai.dpdns.org</string>

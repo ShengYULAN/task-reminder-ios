@@ -15,9 +15,10 @@ struct TaskApp: App {
         .onChange(of: scenePhase) { phase in
             switch phase {
             case .active:
-                // 回到前台时顺便和服务器对一下任务，重排本地提醒并刷新桌面小组件
+                // 回到前台时顺便和服务器对一下任务，重排本地提醒并刷新小组件与实时活动
                 WidgetCenter.shared.reloadAllTimelines()
                 Task { await NotificationManager.shared.syncFromServer(force: false) }
+                Task { await TaskLiveActivityManager.shared.syncFromServer(force: false) }
             case .background:
                 appDelegate.scheduleAppRefresh()
             default:
@@ -60,6 +61,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         scheduleAppRefresh()
         let work = Task {
             let ok = await NotificationManager.shared.syncFromServer(force: true)
+            await TaskLiveActivityManager.shared.syncFromServer(force: true)
             if ok {
                 WidgetCenter.shared.reloadAllTimelines()
             }

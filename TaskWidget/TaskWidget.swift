@@ -2,6 +2,7 @@ import WidgetKit
 import SwiftUI
 import Foundation
 import AppIntents
+import ActivityKit
 
 // 和主 App 共用同一个线上任务服务（数据来自 /api/tasks 和 /api/settings）
 private let appBaseURL = "https://tasks.suixietai.dpdns.org"
@@ -1004,12 +1005,12 @@ struct WeekModel {
 
 struct WeekTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> TaskEntry {
-        context.family == .accessoryRectangular ? TaskEntry.sample : TaskEntry.sampleWeek
+        TaskEntry.sampleWeek
     }
 
     func getSnapshot(in context: Context, completion: @escaping (TaskEntry) -> Void) {
         if context.isPreview || context.family == .accessoryCircular {
-            completion(context.family == .accessoryRectangular ? TaskEntry.sample : TaskEntry.sampleWeek)
+            completion(TaskEntry.sampleWeek)
             return
         }
         Task {
@@ -1022,14 +1023,6 @@ struct WeekTimelineProvider: TimelineProvider {
         // 锁屏圆形只显示固定的快速新建入口，不需要拉任务数据或定时刷新。
         if context.family == .accessoryCircular {
             completion(Timeline(entries: [TaskEntry.sampleWeek], policy: .never))
-            return
-        }
-        // 锁屏矩形显示今日任务列表：正常拉取任务数据，按提醒/截止/零点切换，并约每 30 分钟向系统请求刷新。
-        if context.family == .accessoryRectangular {
-            Task {
-                let base = await TaskDataLoader.loadEntry()
-                completion(makeTimeline(from: base, refreshAfter: 30 * 60))
-            }
             return
         }
         // 点小组件里的时间标题或时间范围按钮时，先用本地缓存同步返回一条时间线，
@@ -1596,85 +1589,8 @@ struct QuickAddWidgetView: View {
     }
 }
 
-// 复用现有的 TaskWeekWidget kind：桌面尺寸显示一周任务；锁屏圆形显示快速新建入口，锁屏矩形显示今日任务列表。
-// 不再新增独立 Widget kind，避免系统锁屏小组件列表缓存不刷新导致找不到入口。
-struct LockScreenTaskListView: View {
-    let entry: TaskEntry
-
-    var body: some View {
-        let model = WeekModel(entry: entry, range: .oneDay)
-        let pending = model.rows.filter { !$0.isCompleted }
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: "checklist")
-                    .font(.system(size: 10.5, weight: .bold))
-                Text("今日任务")
-                    .font(.system(size: 12, weight: .bold))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if entry.isStale {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                Text(badgeText(model: model, pendingCount: pending.count))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if pending.isEmpty {
-                Text(emptyText(model: model))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .padding(.top, 1)
-            } else {
-                ForEach(Array(pending.prefix(3))) { row in
-                    HStack(spacing: 5) {
-                        Image(systemName: "circle")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.85))
-                        Text(timeText(row))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.65))
-                            .lineLimit(1)
-                            .frame(width: 29, alignment: .leading)
-                        Text(row.title)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .containerBackground(for: .widget) {
-            Color.clear
-        }
-        .widgetURL(URL(string: "taskreminder://today"))
-    }
-
-    private func badgeText(model: WeekModel, pendingCount: Int) -> String {
-        if entry.errorMessage != nil { return "离线" }
-        if model.rows.isEmpty { return "无任务" }
-        if pendingCount == 0 { return "全部完成" }
-        return "\(pendingCount) 项待办"
-    }
-
-    private func emptyText(model: WeekModel) -> String {
-        if entry.errorMessage != nil { return "点一下打开任务" }
-        if model.rows.isEmpty { return "今天没有安排" }
-        return "今天的任务都完成啦"
-    }
-
-    private func timeText(_ row: WeekTaskRow) -> String {
-        if row.isOverdue { return "逾期" }
-        return row.timeLabel
-            .replacingOccurrences(of: " 截止", with: "")
-            .replacingOccurrences(of: " 提醒", with: "")
-    }
-}
-
+// 复用现有的 TaskWeekWidget kind：桌面尺寸显示一周任务，锁屏圆形显示快速新建入口。
+// 锁屏任务清单改由实时活动展示，不再提供锁屏矩形任务列表小组件。
 struct TaskWeekOrQuickAddEntryView: View {
     @Environment(\.widgetFamily) private var family
     let entry: TaskEntry
@@ -1683,8 +1599,6 @@ struct TaskWeekOrQuickAddEntryView: View {
         switch family {
         case .accessoryCircular:
             QuickAddWidgetView()
-        case .accessoryRectangular:
-            LockScreenTaskListView(entry: entry)
         default:
             TaskWeekEntryView(entry: entry)
         }
@@ -1695,6 +1609,7 @@ struct TaskWeekOrQuickAddEntryView: View {
 struct TaskWidgetsBundle: WidgetBundle {
     var body: some Widget {
         TaskWeekWidget()
+        TaskLiveActivityWidget()
     }
 }
 
@@ -1716,11 +1631,192 @@ struct TaskWeekWidget: Widget {
             TaskWeekOrQuickAddEntryView(entry: entry)
         }
         .configurationDisplayName("任务")
-        .description("桌面显示一周任务；锁屏矩形显示今日任务列表，圆形快速新建任务")
+        .description("桌面显示一周任务；锁屏圆形快速新建任务")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
-            .accessoryCircular, .accessoryRectangular
+            .accessoryCircular
         ])
         .contentMarginsDisabled()
+    }
+}
+
+// MARK: - 锁屏实时活动
+
+private enum ActivityPalette {
+    static let background = Color(red: 0.055, green: 0.075, blue: 0.16)
+    static let accent = Color(red: 0.43, green: 0.69, blue: 1.0)
+    static let warn = Color(red: 1.0, green: 0.64, blue: 0.36)
+}
+
+struct TaskLiveActivityWidget: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: TaskActivityAttributes.self) { context in
+            TaskLiveActivityLockScreenView(state: context.state, isStale: context.isStale)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checklist")
+                        Text("任务")
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(ActivityPalette.accent)
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text("\(context.state.pendingCount) 项待办")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if context.state.rows.isEmpty {
+                            Text("暂无待办任务")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.82))
+                        } else {
+                            ForEach(Array(context.state.rows.prefix(2))) { row in
+                                HStack(spacing: 5) {
+                                    Text(row.timeLabel)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(row.isOverdue ? ActivityPalette.warn : ActivityPalette.accent)
+                                        .frame(width: 54, alignment: .leading)
+                                        .lineLimit(1)
+                                    Text(row.title)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } compactLeading: {
+                Image(systemName: "checklist")
+                    .foregroundStyle(ActivityPalette.accent)
+            } compactTrailing: {
+                Text("\(context.state.pendingCount)")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(ActivityPalette.accent)
+            } minimal: {
+                Image(systemName: "checklist")
+                    .foregroundStyle(ActivityPalette.accent)
+            }
+        }
+    }
+}
+
+struct TaskLiveActivityLockScreenView: View {
+    let state: TaskActivityAttributes.ContentState
+    let isStale: Bool
+
+    private var visibleRows: [TaskActivityRow] {
+        Array(state.rows.prefix(6))
+    }
+
+    private var hiddenCount: Int {
+        max(0, state.pendingCount - visibleRows.count)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            header
+            summary
+            if visibleRows.isEmpty {
+                emptyState
+            } else {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    ForEach(visibleRows) { row in
+                        TaskActivityRowView(row: row)
+                    }
+                }
+                .padding(.top, 1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
+        .foregroundStyle(.white)
+        .activityBackgroundTint(ActivityPalette.background)
+        .activitySystemActionForegroundColor(.white)
+        .widgetURL(URL(string: "taskreminder://today"))
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            QuickAddBrandIcon()
+                .frame(width: 17, height: 17)
+            Text("任务清单")
+                .font(.system(size: 13.5, weight: .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if isStale {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ActivityPalette.warn)
+            }
+            Text("更新 \(clockText(state.generatedAt.timeIntervalSince1970 * 1000.0, offsetMinutes: state.offsetMinutes))")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.55))
+                .lineLimit(1)
+        }
+    }
+
+    private var summary: some View {
+        HStack(spacing: 5) {
+            Text("待办 \(state.pendingCount)")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(ActivityPalette.accent)
+            Text("今天 \(state.todayPendingCount) · 逾期 \(state.overdueCount) · 完成 \(state.completedCount)")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.72))
+            Spacer(minLength: 2)
+            if hiddenCount > 0 {
+                Text("还有 \(hiddenCount) 项")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.78)
+    }
+
+    private var emptyState: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(ActivityPalette.accent)
+            Text(state.completedCount > 0 ? "当前没有待办任务" : "暂无待办任务")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .frame(height: 15)
+    }
+}
+
+private struct TaskActivityRowView: View {
+    let row: TaskActivityRow
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "circle")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(row.isOverdue ? ActivityPalette.warn : Color.white.opacity(0.82))
+            Text(row.timeLabel)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(row.isOverdue ? ActivityPalette.warn : Color.white.opacity(0.62))
+                .frame(width: 56, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+            Text(row.title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .frame(height: 15)
     }
 }

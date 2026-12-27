@@ -165,6 +165,7 @@ struct RootView: View {
                 model.refreshAfterQuickAdd()
                 WidgetCenter.shared.reloadAllTimelines()
                 Task { await NotificationManager.shared.syncFromServer(force: true) }
+                Task { await TaskLiveActivityManager.shared.syncFromServer(force: true) }
             }
         }
     }
@@ -251,6 +252,7 @@ struct WebViewContainer: UIViewRepresentable {
             WidgetCenter.shared.reloadAllTimelines()
             applyPendingTabIfNeeded(webView)
             Task { await NotificationManager.shared.syncFromServer(force: false) }
+            Task { await TaskLiveActivityManager.shared.syncFromServer(force: false) }
         }
 
         private func applyPendingTabIfNeeded(_ webView: WKWebView) {
@@ -393,6 +395,7 @@ struct WebViewContainer: UIViewRepresentable {
                 if type == "dataChanged" {
                     WidgetCenter.shared.reloadAllTimelines()
                     Task { await NotificationManager.shared.scheduleSync() }
+                    Task { @MainActor in TaskLiveActivityManager.shared.scheduleSync() }
                 }
             }
         }
