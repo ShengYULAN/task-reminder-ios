@@ -1004,14 +1004,12 @@ struct WeekModel {
 
 struct WeekTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> TaskEntry {
-        TaskEntry.sampleWeek
+        context.family == .accessoryRectangular ? TaskEntry.sample : TaskEntry.sampleWeek
     }
 
     func getSnapshot(in context: Context, completion: @escaping (TaskEntry) -> Void) {
-        if context.isPreview
-            || context.family == .accessoryCircular
-            || context.family == .accessoryRectangular {
-            completion(TaskEntry.sampleWeek)
+        if context.isPreview || context.family == .accessoryCircular {
+            completion(context.family == .accessoryRectangular ? TaskEntry.sample : TaskEntry.sampleWeek)
             return
         }
         Task {
@@ -1021,9 +1019,17 @@ struct WeekTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<TaskEntry>) -> Void) {
-        // 锁屏只显示固定的快速新建入口，不需要拉任务数据或定时刷新。
-        if context.family == .accessoryCircular || context.family == .accessoryRectangular {
+        // 锁屏圆形只显示固定的快速新建入口，不需要拉任务数据或定时刷新。
+        if context.family == .accessoryCircular {
             completion(Timeline(entries: [TaskEntry.sampleWeek], policy: .never))
+            return
+        }
+        // 锁屏矩形显示今日任务列表：正常拉取任务数据，按提醒/截止/零点切换，并约每 30 分钟向系统请求刷新。
+        if context.family == .accessoryRectangular {
+            Task {
+                let base = await TaskDataLoader.loadEntry()
+                completion(makeTimeline(from: base, refreshAfter: 30 * 60))
+            }
             return
         }
         // 点小组件里的时间标题或时间范围按钮时，先用本地缓存同步返回一条时间线，
@@ -1590,16 +1596,95 @@ struct QuickAddWidgetView: View {
     }
 }
 
-// 复用现有的 TaskWeekWidget kind：桌面尺寸显示一周任务，锁屏尺寸显示快速新建入口。
+// 复用现有的 TaskWeekWidget kind：桌面尺寸显示一周任务；锁屏圆形显示快速新建入口，锁屏矩形显示今日任务列表。
 // 不再新增独立 Widget kind，避免系统锁屏小组件列表缓存不刷新导致找不到入口。
+struct LockScreenTaskListView: View {
+    let entry: TaskEntry
+
+    var body: some View {
+        let model = WeekModel(entry: entry, range: .oneDay)
+        let pending = model.rows.filter { !$0.isCompleted }
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text("今日任务")
+                    .font(.system(size: 12, weight: .bold))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if entry.isStale {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(badgeText(model: model, pendingCount: pending.count))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if pending.isEmpty {
+                Text(emptyText(model: model))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .padding(.top, 1)
+            } else {
+                ForEach(Array(pending.prefix(3))) { row in
+                    HStack(spacing: 5) {
+                        Image(systemName: "circle")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.primary.opacity(0.85))
+                        Text(timeText(row))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.65))
+                            .lineLimit(1)
+                            .frame(width: 29, alignment: .leading)
+                        Text(row.title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .containerBackground(for: .widget) {
+            Color.clear
+        }
+        .widgetURL(URL(string: "taskreminder://today"))
+    }
+
+    private func badgeText(model: WeekModel, pendingCount: Int) -> String {
+        if entry.errorMessage != nil { return "离线" }
+        if model.rows.isEmpty { return "无任务" }
+        if pendingCount == 0 { return "全部完成" }
+        return "\(pendingCount) 项待办"
+    }
+
+    private func emptyText(model: WeekModel) -> String {
+        if entry.errorMessage != nil { return "点一下打开任务" }
+        if model.rows.isEmpty { return "今天没有安排" }
+        return "今天的任务都完成啦"
+    }
+
+    private func timeText(_ row: WeekTaskRow) -> String {
+        if row.isOverdue { return "逾期" }
+        return row.timeLabel
+            .replacingOccurrences(of: " 截止", with: "")
+            .replacingOccurrences(of: " 提醒", with: "")
+    }
+}
+
 struct TaskWeekOrQuickAddEntryView: View {
     @Environment(\.widgetFamily) private var family
     let entry: TaskEntry
 
     var body: some View {
         switch family {
-        case .accessoryCircular, .accessoryRectangular:
+        case .accessoryCircular:
             QuickAddWidgetView()
+        case .accessoryRectangular:
+            LockScreenTaskListView(entry: entry)
         default:
             TaskWeekEntryView(entry: entry)
         }
@@ -1631,7 +1716,7 @@ struct TaskWeekWidget: Widget {
             TaskWeekOrQuickAddEntryView(entry: entry)
         }
         .configurationDisplayName("任务")
-        .description("桌面显示一周任务；锁屏显示应用标志和「新建任务」入口")
+        .description("桌面显示一周任务；锁屏矩形显示今日任务列表，圆形快速新建任务")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
             .accessoryCircular, .accessoryRectangular

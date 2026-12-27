@@ -60,6 +60,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         scheduleAppRefresh()
         let work = Task {
             let ok = await NotificationManager.shared.syncFromServer(force: true)
+            if ok {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
             task.setTaskCompleted(success: ok)
         }
         task.expirationHandler = {
