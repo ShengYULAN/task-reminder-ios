@@ -221,7 +221,8 @@ struct WebViewContainer: UIViewRepresentable {
         webView.scrollView.minimumZoomScale = 1
         webView.scrollView.maximumZoomScale = 1
         webView.scrollView.bouncesZoom = false
-        webView.allowsBackForwardNavigationGestures = true
+        // 关闭网页前进/后退滑动手势，避免从左侧边缘右滑删除任务时被 WKWebView 截获
+        webView.allowsBackForwardNavigationGestures = false
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
