@@ -1,8 +1,13 @@
 import SwiftUI
 import Foundation
+import PhotosUI
+import UIKit
+import Vision
 
 private let quickAddBaseURL = "https://tasks.suixietai.dpdns.org"
 private let quickAddAccent = Color(red: 0.29, green: 0.44, blue: 1.0)
+private let quickAddMaxImages = 3
+private let quickAddMaxPayloadLength = 780
 
 /// 原生「快速记一条」页：一打开 App（或回到前台）就弹出并自动聚焦键盘。
 /// 说一句话交给 AI 创建任务；如果 AI 觉得信息不够，会像 Planner 一样给出 1~3 道追问，
@@ -24,6 +29,11 @@ struct QuickAddView: View {
     @State private var freeAnswers: [UUID: String] = [:]
     @State private var selectedOptions: [UUID: QuickAddOption] = [:]
     @State private var clarifyRound = 0
+    @State private var attachments: [QuickAddImageAttachment] = []
+    @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var showCameraPicker = false
+    @State private var editingAttachmentTarget: QuickAddAttachmentEditorTarget?
     @FocusState private var inputFocused: Bool
 
     private var trimmedText: String {
@@ -69,7 +79,44 @@ struct QuickAddView: View {
     }
 
     private var primaryDisabled: Bool {
-        isSubmitting || (!allQuestionsAnswered && currentAnswerIsEmpty)
+        isSubmitting || isProcessingRoundImages || (!allQuestionsAnswered && currentAnswerIsEmpty)
+    }
+
+    private var activeQuestionID: UUID? {
+        inClarify ? currentQuestion?.id : nil
+    }
+
+    private var currentAttachments: [QuickAddImageAttachment] {
+        attachments.filter { $0.questionID == activeQuestionID }
+    }
+
+    private var canAttachMoreImages: Bool {
+        currentAttachments.count < quickAddMaxImages
+    }
+
+    private var photoPickerMaxSelection: Int {
+        max(1, quickAddMaxImages - currentAttachments.count)
+    }
+
+    private var isProcessingCurrentImages: Bool {
+        currentAttachments.contains { $0.status == .recognizing }
+    }
+
+    private var isProcessingRoundImages: Bool {
+        guard inClarify, !roundQuestions.isEmpty else { return isProcessingCurrentImages }
+        let ids = Set(roundQuestions.map(\.id))
+        return attachments.contains { attachment in
+            guard let qid = attachment.questionID, ids.contains(qid) else { return false }
+            return attachment.status == .recognizing
+        }
+    }
+
+    private var hasNormalSendableContent: Bool {
+        !trimmedText.isEmpty || !ocrTexts(for: nil).isEmpty
+    }
+
+    private var normalSubmitDisabled: Bool {
+        isSubmitting || isProcessingCurrentImages || !hasNormalSendableContent
     }
 
     var body: some View {
@@ -142,6 +189,43 @@ struct QuickAddView: View {
                 refocusInput()
             }
         }
+        .onChange(of: photoPickerItems) { _, items in
+            handlePhotoPickerItems(items)
+        }
+        .onChange(of: showPhotoPicker) { _, isPresented in
+            if !isPresented && !showCameraPicker && !isSubmitting {
+                refocusInput()
+            }
+        }
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $photoPickerItems,
+            maxSelectionCount: photoPickerMaxSelection,
+            matching: .images
+        )
+        .fullScreenCover(isPresented: $showCameraPicker, onDismiss: {
+            if !isSubmitting {
+                refocusInput()
+            }
+        }) {
+            QuickAddCameraPicker(
+                onPicked: { image in
+                    showCameraPicker = false
+                    addImage(image, questionID: activeQuestionID)
+                },
+                onCancel: {
+                    showCameraPicker = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(item: $editingAttachmentTarget) { target in
+            QuickAddOCRTextEditor(
+                initialText: attachments.first(where: { $0.id == target.id })?.text ?? ""
+            ) { newText in
+                updateAttachmentText(id: target.id, text: newText)
+            }
+        }
     }
 
     // MARK: - 首次输入界面
@@ -153,7 +237,7 @@ struct QuickAddView: View {
         Text("快速记一条")
             .font(.system(size: 32, weight: .heavy, design: .rounded))
             .foregroundStyle(.primary)
-        Text("说一句就行，AI 自动拆出时间和提醒。")
+        Text("说一句，或拍张图识别文字，AI 自动拆出时间和提醒。")
             .font(.system(size: 15, weight: .medium))
             .foregroundStyle(.secondary)
             .padding(.top, 8)
@@ -494,29 +578,55 @@ struct QuickAddView: View {
     }
 
     private var inputCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(quickAddAccent)
-                .padding(.top, 4)
+        VStack(alignment: .leading, spacing: inClarify ? 8 : 10) {
+            HStack(alignment: inClarify ? .center : .top, spacing: 10) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(quickAddAccent)
+                    .padding(.top, inClarify ? 0 : 4)
 
-            TextField(inputPlaceholder, text: inputBinding)
-                .font(.system(size: inClarify ? 16.5 : 18, weight: .semibold))
-                .foregroundStyle(.primary)
-                .focused($inputFocused)
-                .submitLabel(inputSubmitLabel)
-                .onSubmit {
-                    if inClarify {
-                        handlePlannerKeyboardSubmit()
-                    } else {
-                        submitTyped()
+                TextField(inputPlaceholder, text: inputBinding)
+                    .font(.system(size: inClarify ? 16.5 : 18, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .focused($inputFocused)
+                    .submitLabel(inputSubmitLabel)
+                    .onSubmit {
+                        if inClarify {
+                            handlePlannerKeyboardSubmit()
+                        } else {
+                            submitTyped()
+                        }
+                    }
+                    .disabled(isSubmitting)
+                    .accessibilityLabel(inClarify ? "回答当前问题" : "任务内容")
+
+                if inClarify {
+                    HStack(spacing: 6) {
+                        photoPickerButton(compact: true)
+                        cameraButton(compact: true)
                     }
                 }
-                .disabled(isSubmitting)
-                .accessibilityLabel(inClarify ? "回答当前问题" : "任务内容")
+            }
+
+            if !currentAttachments.isEmpty {
+                attachmentStrip
+            }
+
+            if !inClarify {
+                HStack(spacing: 8) {
+                    photoPickerButton(compact: false)
+                    cameraButton(compact: false)
+                    Spacer(minLength: 0)
+                    if !currentAttachments.isEmpty {
+                        Text("\(currentAttachments.count)/\(quickAddMaxImages) 张")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, inClarify ? 13 : 18)
+        .padding(.vertical, inClarify ? 11 : 14)
         .frame(minHeight: inClarify ? 54 : 76, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -529,6 +639,170 @@ struct QuickAddView: View {
                     lineWidth: 1.5
                 )
         )
+    }
+
+    private func photoPickerButton(compact: Bool) -> some View {
+        Button {
+            guard canAttachMoreImages else {
+                errorMessage = "每条消息最多添加 \(quickAddMaxImages) 张图片"
+                return
+            }
+            errorMessage = nil
+            inputFocused = false
+            showPhotoPicker = true
+        } label: {
+            attachmentActionLabel(systemName: "photo.on.rectangle", title: "图片", compact: compact)
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting || !canAttachMoreImages)
+        .opacity((isSubmitting || !canAttachMoreImages) ? 0.4 : 1)
+        .accessibilityLabel("从相册添加图片")
+    }
+
+    private func cameraButton(compact: Bool) -> some View {
+        Button {
+            openCamera()
+        } label: {
+            attachmentActionLabel(systemName: "camera.fill", title: "拍照", compact: compact)
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting || !canAttachMoreImages)
+        .opacity((isSubmitting || !canAttachMoreImages) ? 0.4 : 1)
+        .accessibilityLabel("拍照并识别文字")
+    }
+
+    @ViewBuilder
+    private func attachmentActionLabel(systemName: String, title: String, compact: Bool) -> some View {
+        if compact {
+            Image(systemName: systemName)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(quickAddAccent)
+                .frame(width: 34, height: 34)
+                .background(quickAddAccent.opacity(0.12), in: Circle())
+        } else {
+            HStack(spacing: 5) {
+                Image(systemName: systemName)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(quickAddAccent)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(quickAddAccent.opacity(0.12), in: Capsule())
+        }
+    }
+
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(currentAttachments.enumerated()), id: \.element.id) { index, attachment in
+                    attachmentChip(attachment, index: index + 1)
+                }
+            }
+            .padding(.vertical, 1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func attachmentChip(_ attachment: QuickAddImageAttachment, index: Int) -> some View {
+        HStack(spacing: 7) {
+            Button {
+                guard attachment.status == .done else { return }
+                editingAttachmentTarget = QuickAddAttachmentEditorTarget(id: attachment.id)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(uiImage: attachment.thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 42, height: 42)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        attachmentStatusTitle(attachment, index: index)
+                        attachmentStatusSubtitle(attachment)
+                    }
+                    .frame(width: 126, alignment: .leading)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(attachment.status != .done || isSubmitting)
+            .accessibilityLabel(attachmentAccessibilityLabel(attachment, index: index))
+
+            Button {
+                removeAttachment(attachment.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Color.secondary.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+            .disabled(isSubmitting)
+            .accessibilityLabel("移除图片 \(index)")
+        }
+        .padding(6)
+        .background(
+            Color(uiColor: .systemBackground).opacity(0.9),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func attachmentStatusTitle(_ attachment: QuickAddImageAttachment, index: Int) -> some View {
+        switch attachment.status {
+        case .recognizing:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("图片 \(index) 识别中…")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        case .done:
+            Text("图片 \(index) · 已识别 \(attachment.text.count) 字")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(quickAddAccent)
+        case .failed(_):
+            Text("图片 \(index) 未识别到文字")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.red)
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentStatusSubtitle(_ attachment: QuickAddImageAttachment) -> some View {
+        switch attachment.status {
+        case .recognizing:
+            Text("请稍等，正在提取图片里的文字")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .done:
+            Text(attachment.text.replacingOccurrences(of: "\n", with: " "))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .failed(let message):
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(.red.opacity(0.85))
+                .lineLimit(2)
+        }
+    }
+
+    private func attachmentAccessibilityLabel(_ attachment: QuickAddImageAttachment, index: Int) -> String {
+        switch attachment.status {
+        case .recognizing:
+            return "图片 \(index)，正在识别文字"
+        case .done:
+            return "图片 \(index)，已识别 \(attachment.text.count) 字，点按可编辑"
+        case .failed(let message):
+            return "图片 \(index)，识别失败：\(message)"
+        }
     }
 
     @ViewBuilder
@@ -567,8 +841,8 @@ struct QuickAddView: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
         .tint(quickAddAccent)
-        .disabled(trimmedText.isEmpty || isSubmitting)
-        .opacity(trimmedText.isEmpty ? 0.55 : 1)
+        .disabled(normalSubmitDisabled)
+        .opacity(normalSubmitDisabled ? 0.55 : 1)
     }
 
     // MARK: - 交互
@@ -592,6 +866,133 @@ struct QuickAddView: View {
         }
     }
 
+    // MARK: - 图片与拍照 OCR
+
+    private func openCamera() {
+        guard !isSubmitting, canAttachMoreImages else { return }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            errorMessage = "当前设备不能使用相机"
+            return
+        }
+        errorMessage = nil
+        inputFocused = false
+        showCameraPicker = true
+    }
+
+    private func handlePhotoPickerItems(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let targetQuestionID = activeQuestionID
+        let existingCount = attachments.filter { $0.questionID == targetQuestionID }.count
+        let available = max(0, quickAddMaxImages - existingCount)
+        photoPickerItems = []
+        guard available > 0 else {
+            errorMessage = "每条消息最多添加 \(quickAddMaxImages) 张图片"
+            return
+        }
+        let selected = Array(items.prefix(available))
+        if !selected.isEmpty {
+            errorMessage = nil
+            inputFocused = false
+        }
+        for item in selected {
+            loadPhotoPickerItem(item, questionID: targetQuestionID)
+        }
+    }
+
+    private func loadPhotoPickerItem(_ item: PhotosPickerItem, questionID: UUID?) {
+        Task { @MainActor in
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self),
+                      let image = UIImage(data: data) else {
+                    errorMessage = "这张图片读取失败，换一张试试。"
+                    return
+                }
+                addImage(image, questionID: questionID)
+            } catch {
+                errorMessage = "这张图片读取失败，换一张试试。"
+            }
+        }
+    }
+
+    private func addImage(_ image: UIImage, questionID: UUID?) {
+        let existingCount = attachments.filter { $0.questionID == questionID }.count
+        guard existingCount < quickAddMaxImages else {
+            errorMessage = "每条消息最多添加 \(quickAddMaxImages) 张图片"
+            return
+        }
+        let attachmentID = UUID()
+        let thumbnail = image.preparingThumbnail(of: CGSize(width: 96, height: 96)) ?? image
+        attachments.append(
+            QuickAddImageAttachment(
+                id: attachmentID,
+                questionID: questionID,
+                thumbnail: thumbnail,
+                status: .recognizing,
+                text: ""
+            )
+        )
+        errorMessage = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = QuickAddOCR.recognize(image)
+            DispatchQueue.main.async {
+                guard let index = attachments.firstIndex(where: { $0.id == attachmentID }) else { return }
+                switch result {
+                case .success(let text):
+                    attachments[index].status = .done
+                    attachments[index].text = text
+                case .failure(let message):
+                    attachments[index].status = .failed(message)
+                    attachments[index].text = ""
+                }
+            }
+        }
+    }
+
+    private func removeAttachment(_ id: UUID) {
+        guard !isSubmitting else { return }
+        attachments.removeAll { $0.id == id }
+        if editingAttachmentTarget?.id == id {
+            editingAttachmentTarget = nil
+        }
+    }
+
+    private func updateAttachmentText(id: UUID, text: String) {
+        guard let index = attachments.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        attachments[index].text = trimmed
+        attachments[index].status = trimmed.isEmpty ? .failed("图片没有识别文字") : .done
+    }
+
+    private func ocrTexts(for questionID: UUID?) -> [String] {
+        attachments
+            .filter { $0.questionID == questionID && $0.status == .done }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func ocrPromptBlock(for questionID: UUID?) -> String {
+        let texts = ocrTexts(for: questionID)
+        guard !texts.isEmpty else { return "" }
+        if texts.count == 1 {
+            return "【图片识别文字】\n\(texts[0])"
+        }
+        return texts.enumerated().map { index, text in
+            "【图片\(index + 1) 识别文字】\n\(text)"
+        }.joined(separator: "\n\n")
+    }
+
+    private func clearSentAttachments(fromClarify: Bool, roundQuestionIDs: Set<UUID>) {
+        if fromClarify {
+            attachments.removeAll { attachment in
+                guard let qid = attachment.questionID else { return false }
+                return roundQuestionIDs.contains(qid)
+            }
+        } else {
+            attachments.removeAll { $0.questionID == nil }
+        }
+    }
+
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
             withAnimation(.easeOut(duration: 0.2)) {
@@ -609,17 +1010,28 @@ struct QuickAddView: View {
     }
 
     private func answerValue(for question: QuickAddQuestion) -> String {
+        let base: String
         if let option = selectedOptions[question.id] {
-            return option.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            base = option.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            base = (freeAnswers[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return (freeAnswers[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ocr = ocrTexts(for: question.id).joined(separator: "\n")
+        return [base, ocr].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     private func answerDisplay(for question: QuickAddQuestion) -> String {
+        let base: String
         if let option = selectedOptions[question.id] {
-            return option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            base = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            base = (freeAnswers[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return (freeAnswers[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasImages = !ocrTexts(for: question.id).isEmpty
+        if base.isEmpty && hasImages {
+            return "图片识别文字"
+        }
+        return hasImages ? base + "（含图片文字）" : base
     }
 
     private func goToQuestion(_ index: Int) {
@@ -671,7 +1083,11 @@ struct QuickAddView: View {
 
     private func submitAllAnswers() {
         guard !isSubmitting, !roundQuestions.isEmpty else { return }
-        var lines: [String] = ["针对这轮追问的回答："]
+        guard !isProcessingRoundImages else {
+            errorMessage = "图片还在识别文字，稍等一下"
+            return
+        }
+        var entries: [(question: String, answer: String)] = []
         var displayLines: [String] = []
         for (index, question) in roundQuestions.enumerated() {
             let value = answerValue(for: question)
@@ -681,23 +1097,52 @@ struct QuickAddView: View {
                 refocusInput()
                 return
             }
-            let questionShort = String(question.question.prefix(60))
-            let valueShort = String(value.prefix(160))
-            let display = answerDisplay(for: question)
-            lines.append("问题 \(index + 1)：\(questionShort)")
-            lines.append("回答 \(index + 1)：\(valueShort)")
-            displayLines.append("\(index + 1). \(display)")
+            entries.append((question.question, value))
+            displayLines.append("\(index + 1). \(answerDisplay(for: question))")
         }
-        let composed = lines.joined(separator: "\n")
+        let composed = composePlannerAnswers(entries)
         let display = "第 \(clarifyRound) 轮回答：\n" + displayLines.joined(separator: "\n")
         sendRequest(content: composed, display: display, fromClarify: true)
     }
 
+    private func composePlannerAnswers(_ entries: [(question: String, answer: String)]) -> String {
+        let header = "针对这轮追问的回答："
+        let questionLines = entries.enumerated().map {
+            "问题 \($0.offset + 1)：\(String($0.element.question.prefix(48)))"
+        }
+        let fixedLength = header.count
+            + questionLines.reduce(0) { $0 + $1.count }
+            + entries.count * 12
+        let answerBudget = max(60, (quickAddMaxPayloadLength - fixedLength) / max(1, entries.count))
+        var lines: [String] = [header]
+        for (index, entry) in entries.enumerated() {
+            lines.append(questionLines[index])
+            lines.append("回答 \(index + 1)：\(String(entry.answer.prefix(answerBudget)))")
+        }
+        return String(lines.joined(separator: "\n").prefix(quickAddMaxPayloadLength))
+    }
+
     private func submitTyped() {
         guard !isSubmitting else { return }
-        let content = trimmedText
-        guard !content.isEmpty else { return }
-        sendRequest(content: content, display: content, fromClarify: false)
+        guard !isProcessingCurrentImages else {
+            errorMessage = "图片还在识别文字，稍等一下"
+            return
+        }
+        let typed = trimmedText
+        let ocrBlock = ocrPromptBlock(for: nil)
+        guard !typed.isEmpty || !ocrBlock.isEmpty else { return }
+        let combined = [typed, ocrBlock].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let content = String(combined.prefix(quickAddMaxPayloadLength))
+        let display: String
+        if typed.isEmpty {
+            let ocrOnly = ocrTexts(for: nil).joined(separator: " ")
+            display = "图片文字：" + String(ocrOnly.prefix(160))
+        } else if ocrBlock.isEmpty {
+            display = typed
+        } else {
+            display = typed + "\n（附图片识别文字）"
+        }
+        sendRequest(content: content, display: display, fromClarify: false)
     }
 
     private func buildQuestions(from result: QuickAddResponse) -> [QuickAddQuestion] {
@@ -734,6 +1179,8 @@ struct QuickAddView: View {
 
         let requestHistory = history
         let requestClarifyRound = fromClarify ? clarifyRound : 0
+        let requestRoundQuestionIDs = fromClarify ? Set(roundQuestions.map(\.id)) : []
+        let previousText = text
         let userMessage = QuickAddMessage(
             role: "user",
             content: contentToSend,
@@ -764,21 +1211,25 @@ struct QuickAddView: View {
                 let reply = result.reply?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 if result.mode == "clarify" {
-                    let questions = buildQuestions(from: result)
-                    if questions.isEmpty {
+                    let questionList = buildQuestions(from: result)
+                    if questionList.isEmpty {
                         throw QuickAddServiceError(message: "AI 没有给出明确的问题，请再试一次。")
                     }
                     let newRound = result.clarifyRound ?? (clarifyRound + 1)
                     history = requestHistory + [
                         QuickAddHistoryMessage(role: "user", content: contentToSend),
-                        QuickAddHistoryMessage(role: "assistant", content: historyDescription(for: questions)),
+                        QuickAddHistoryMessage(role: "assistant", content: historyDescription(for: questionList)),
                     ]
                     withAnimation(.easeOut(duration: 0.18)) {
                         clarifyRound = newRound
-                        roundQuestions = questions
+                        roundQuestions = questionList
                         currentQuestionIndex = 0
                         freeAnswers = [:]
                         selectedOptions = [:]
+                        clearSentAttachments(
+                            fromClarify: fromClarify,
+                            roundQuestionIDs: requestRoundQuestionIDs
+                        )
                     }
                     errorMessage = nil
                     refocusInput()
@@ -787,6 +1238,10 @@ struct QuickAddView: View {
 
                 let actions = result.actions ?? []
                 if !actions.isEmpty {
+                    clearSentAttachments(
+                        fromClarify: fromClarify,
+                        roundQuestionIDs: requestRoundQuestionIDs
+                    )
                     let finalReply = reply.isEmpty ? "已添加" : reply
                     onSaved(finalReply)
                     dismiss()
@@ -807,6 +1262,10 @@ struct QuickAddView: View {
                         freeAnswers = [:]
                         selectedOptions = [:]
                         clarifyRound = 0
+                        clearSentAttachments(
+                            fromClarify: fromClarify,
+                            roundQuestionIDs: requestRoundQuestionIDs
+                        )
                     }
                     errorMessage = nil
                     refocusInput()
@@ -815,7 +1274,7 @@ struct QuickAddView: View {
                         conversation.remove(at: index)
                     }
                     if !fromClarify && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        text = contentToSend
+                        text = previousText
                     }
                     errorMessage = "没识别出要添加的任务，换个说法再试试。"
                     refocusInput()
@@ -826,7 +1285,7 @@ struct QuickAddView: View {
                     conversation.remove(at: index)
                 }
                 if !fromClarify && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    text = contentToSend
+                    text = previousText
                 }
                 errorMessage = error.localizedDescription
                 refocusInput()
@@ -840,6 +1299,164 @@ private struct QuickAddMessage: Identifiable {
     let role: String
     let content: String
     let display: String
+}
+
+private enum QuickAddImageStatus: Equatable {
+    case recognizing
+    case done
+    case failed(String)
+}
+
+private struct QuickAddImageAttachment: Identifiable {
+    let id: UUID
+    let questionID: UUID?
+    let thumbnail: UIImage
+    var status: QuickAddImageStatus
+    var text: String
+}
+
+private struct QuickAddAttachmentEditorTarget: Identifiable {
+    let id: UUID
+}
+
+private struct QuickAddOCRTextEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    let onSave: (String) -> Void
+
+    init(initialText: String, onSave: @escaping (String) -> Void) {
+        _text = State(initialValue: initialText)
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            TextEditor(text: $text)
+                .font(.system(size: 16))
+                .padding(12)
+                .background(Color(uiColor: .systemBackground))
+                .navigationTitle("图片识别文字")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            dismiss()
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") {
+                            onSave(text)
+                            dismiss()
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+        }
+    }
+}
+
+private struct QuickAddCameraPicker: UIViewControllerRepresentable {
+    let onPicked: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let parent: QuickAddCameraPicker
+
+        init(_ parent: QuickAddCameraPicker) {
+            self.parent = parent
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let image = info[.originalImage] as? UIImage {
+                parent.onPicked(image)
+            } else {
+                parent.onCancel()
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.onCancel()
+        }
+    }
+}
+
+private enum QuickAddOCRResult {
+    case success(String)
+    case failure(String)
+}
+
+private enum QuickAddOCR {
+    static func recognize(_ image: UIImage) -> QuickAddOCRResult {
+        let normalized = normalizedImage(image, maxDimension: 2000)
+        guard let cgImage = normalized.cgImage else {
+            return .failure("图片读取失败，换一张试试")
+        }
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        do {
+            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+        } catch {
+            return .failure("图片文字识别失败，换一张试试")
+        }
+
+        let observations = (request.results ?? []).sorted { lhs, rhs in
+            let dy = lhs.boundingBox.midY - rhs.boundingBox.midY
+            if abs(dy) > 0.012 {
+                return dy > 0
+            }
+            return lhs.boundingBox.minX < rhs.boundingBox.minX
+        }
+        let lines = observations.compactMap { observation -> String? in
+            let line = observation.topCandidates(1).first?.string
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return line.isEmpty ? nil : line
+        }
+        let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            return .failure("没识别到文字，换一张清晰的截图或照片试试")
+        }
+        return .success(text)
+    }
+
+    private static func normalizedImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        guard pixelWidth > 0, pixelHeight > 0 else { return image }
+        let scale = min(1, maxDimension / max(pixelWidth, pixelHeight))
+        let targetSize = CGSize(
+            width: max(1, floor(pixelWidth * scale)),
+            height: max(1, floor(pixelHeight * scale))
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
 }
 
 private struct QuickAddQuestion: Identifiable {

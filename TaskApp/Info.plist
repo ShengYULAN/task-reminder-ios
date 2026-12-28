@@ -65,6 +65,10 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>用于拍摄任务相关的照片，并在本机识别照片中的文字来创建或修改任务。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于从相册选择包含任务内容的图片，并在本机识别图片中的文字。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>WKAppBoundDomains</key>
