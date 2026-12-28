@@ -8,6 +8,7 @@ private let appHost = "tasks.suixietai.dpdns.org"
 final class WebViewModel: ObservableObject {
     @Published var isLoading = true
     @Published var loadError: String?
+    @Published var showQuickAdd = false
     weak var webView: WKWebView?
     private var hasStartedLoad = false
     private var pendingPath: String?
@@ -69,7 +70,6 @@ final class WebViewModel: ObservableObject {
 struct RootView: View {
     @StateObject private var model = WebViewModel()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showQuickAdd = false
     @State private var quickAddToast: String?
 
     var body: some View {
@@ -156,7 +156,7 @@ struct RootView: View {
             let destination = url.host?.lowercased() ?? ""
             if destination == "quick-add" {
                 // 锁屏「快速新建」小组件：直接弹原生输入页，不等网页加载
-                showQuickAdd = true
+                model.showQuickAdd = true
                 return
             }
             if destination == "week" {
@@ -166,7 +166,7 @@ struct RootView: View {
                 model.load(path: "/?view=today")
             }
         }
-        .fullScreenCover(isPresented: $showQuickAdd) {
+        .fullScreenCover(isPresented: $model.showQuickAdd) {
             QuickAddView { message in
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                     quickAddToast = message
@@ -181,10 +181,10 @@ struct RootView: View {
 
     /// 每次打开 App 或从后台回到前台，都直接弹出原生快速记一条页并自动弹键盘。
     private func presentQuickAddIfNeeded() {
-        guard !showQuickAdd else { return }
+        guard !model.showQuickAdd else { return }
         DispatchQueue.main.async {
-            if !showQuickAdd {
-                showQuickAdd = true
+            if !model.showQuickAdd {
+                model.showQuickAdd = true
             }
         }
     }
@@ -411,6 +411,12 @@ struct WebViewContainer: UIViewRepresentable {
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == "tmNative" else { return }
             if let body = message.body as? [String: Any], let type = body["type"] as? String {
+                if type == "openQuickAdd" {
+                    DispatchQueue.main.async {
+                        self.model.showQuickAdd = true
+                    }
+                    return
+                }
                 if type == "dataChanged" {
                     WidgetCenter.shared.reloadAllTimelines()
                     Task { await NotificationManager.shared.scheduleSync() }
@@ -587,6 +593,18 @@ struct WebViewContainer: UIViewRepresentable {
         bootNativeUI();
       }
       window.tmNativeRefresh = function () { post('dataChanged'); };
+
+      // 原生 App 里右上角箭头直接打开原生「快速记一条」页（支持相册、拍照和本地 OCR），
+      // 不再展开网页版 AI 输入框。
+      document.addEventListener('click', function (event) {
+        var target = event.target;
+        var trigger = target && target.closest ? target.closest('#aiSubmit') : null;
+        if (!trigger) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.stopImmediatePropagation) { event.stopImmediatePropagation(); }
+        post('openQuickAdd');
+      }, true);
     })();
     """#
 }

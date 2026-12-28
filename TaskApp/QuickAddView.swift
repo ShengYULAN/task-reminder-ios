@@ -627,7 +627,6 @@ struct QuickAddView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, inClarify ? 11 : 14)
-        .frame(minHeight: inClarify ? 54 : 76, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(Color(uiColor: .secondarySystemBackground))
