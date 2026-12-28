@@ -23,6 +23,27 @@ enum TaskLiveActivityRange: Int, CaseIterable {
     static let cacheKey = "tm.live.cache.v2"
 }
 
+/// 保存在主 App 的 UserDefaults 里；实时活动里的标签筛选选择（nil = 全部）。
+enum TaskLiveActivityTagSettings {
+    private static let selectedKey = "tm.live.tagFilter"
+
+    static var selectedTag: String? {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: selectedKey) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: selectedKey)
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: selectedKey)
+            }
+        }
+    }
+}
+
 /// App 和小组件扩展共用的实时活动数据结构。
 struct TaskActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
@@ -38,6 +59,18 @@ struct TaskActivityAttributes: ActivityAttributes {
         var weekRows: [TaskActivityRow]
         var isStale: Bool
         var errorMessage: String?
+        /// 当前按哪个标签筛选；nil 表示「全部」。
+        var selectedTag: String? = nil
+        /// 当前任务里出现过的全部标签，用于在锁屏上循环切换。
+        var availableTags: [String]? = nil
+
+        var tagOptions: [String] {
+            availableTags ?? []
+        }
+
+        var selectedTagLabel: String {
+            selectedTag.map { "#\($0)" } ?? "全部"
+        }
 
         var selectedRange: TaskLiveActivityRange {
             TaskLiveActivityRange(rawValue: selectedRangeDays) ?? .week

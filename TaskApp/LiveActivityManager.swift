@@ -10,6 +10,7 @@ final class TaskLiveActivityManager {
     private let baseURL = "https://tasks.suixietai.dpdns.org"
     private let session: URLSession
     private let cacheKey = TaskLiveActivityRange.cacheKey
+    private let snapshotKey = "tm.live.tasks.v1"
     private var lastSyncAt: Date = .distantPast
     private var debounceTask: Task<Void, Never>?
     private var isSyncing = false
@@ -32,7 +33,7 @@ final class TaskLiveActivityManager {
         let timezoneOffsetMinutes: Int?
     }
 
-    private struct LiveTaskItem: Decodable {
+    private struct LiveTaskItem: Codable {
         let id: String
         let title: String?
         let notes: String?
@@ -42,6 +43,13 @@ final class TaskLiveActivityManager {
         let completedAt: Double?
         let createdAt: Double?
         let updatedAt: Double?
+        let tags: [String]?
+    }
+
+    private struct LiveTaskSnapshot: Codable {
+        let tasks: [LiveTaskItem]
+        let offsetMinutes: Int
+        let savedAt: Double
     }
 
     private struct RowDraft {
@@ -76,13 +84,16 @@ final class TaskLiveActivityManager {
             let tasksResponse: TasksResponse = try await fetch("/api/tasks")
             let settingsResponse: SettingsResponse = try await fetch("/api/settings")
             let offset = settingsResponse.timezoneOffsetMinutes ?? currentOffsetMinutes()
+            saveTaskSnapshot(tasks: tasksResponse.tasks, offsetMinutes: offset)
             let state = Self.makeState(
                 tasks: tasksResponse.tasks,
                 offsetMinutes: offset,
                 now: Date(),
                 isStale: false,
-                selectedRangeDays: TaskLiveActivityRange.selectedDays
+                selectedRangeDays: TaskLiveActivityRange.selectedDays,
+                selectedTag: TaskLiveActivityTagSettings.selectedTag
             )
+            TaskLiveActivityTagSettings.selectedTag = state.selectedTag
             if let data = try? JSONEncoder().encode(state) {
                 UserDefaults.standard.set(data, forKey: cacheKey)
             }
@@ -90,7 +101,20 @@ final class TaskLiveActivityManager {
             await apply(state)
             return true
         } catch {
-            if var cached = loadCachedState() {
+            let snapshotState = loadTaskSnapshot().map { snapshot in
+                Self.makeState(
+                    tasks: snapshot.tasks,
+                    offsetMinutes: snapshot.offsetMinutes,
+                    now: Date(),
+                    isStale: true,
+                    selectedRangeDays: TaskLiveActivityRange.selectedDays,
+                    selectedTag: TaskLiveActivityTagSettings.selectedTag
+                )
+            }
+            if let state = snapshotState {
+                TaskLiveActivityTagSettings.selectedTag = state.selectedTag
+                await apply(state)
+            } else if var cached = loadCachedState() {
                 cached.isStale = true
                 cached.selectedRangeDays = TaskLiveActivityRange.selectedDays
                 await apply(cached)
@@ -115,14 +139,43 @@ final class TaskLiveActivityManager {
         return try? JSONDecoder().decode(TaskActivityAttributes.ContentState.self, from: data)
     }
 
+    private func saveTaskSnapshot(tasks: [LiveTaskItem], offsetMinutes: Int) {
+        let snapshot = LiveTaskSnapshot(
+            tasks: tasks,
+            offsetMinutes: offsetMinutes,
+            savedAt: Date().timeIntervalSince1970 * 1000.0
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: snapshotKey)
+        }
+    }
+
+    private func loadTaskSnapshot() -> LiveTaskSnapshot? {
+        guard let data = UserDefaults.standard.data(forKey: snapshotKey) else { return nil }
+        return try? JSONDecoder().decode(LiveTaskSnapshot.self, from: data)
+    }
+
     // MARK: - 启动 / 更新实时活动
 
     private func apply(_ rawState: TaskActivityAttributes.ContentState) async {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        // 以主 App 里保存的当前选择为准，避免网络请求返回时覆盖用户刚切换的范围。
+        // 以主 App 里保存的当前选择为准，避免网络请求返回时覆盖用户刚切换的范围或标签。
         var state = rawState
         state.selectedRangeDays = TaskLiveActivityRange.selectedDays
+        let latestTag = TaskLiveActivityTagSettings.selectedTag
+        if let snapshot = loadTaskSnapshot(),
+           state.availableTags == nil || state.selectedTag != latestTag {
+            state = Self.makeState(
+                tasks: snapshot.tasks,
+                offsetMinutes: snapshot.offsetMinutes,
+                now: Date(),
+                isStale: state.isStale,
+                selectedRangeDays: state.selectedRangeDays,
+                selectedTag: latestTag
+            )
+            TaskLiveActivityTagSettings.selectedTag = state.selectedTag
+        }
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: cacheKey)
         }
@@ -161,8 +214,11 @@ final class TaskLiveActivityManager {
         offsetMinutes: Int,
         now: Date,
         isStale: Bool,
-        selectedRangeDays: Int
+        selectedRangeDays: Int,
+        selectedTag: String?
     ) -> TaskActivityAttributes.ContentState {
+        let availableTags = Self.availableTags(in: tasks)
+        let effectiveTag = Self.effectiveTag(selectedTag, availableTags: availableTags)
         let cal = calendar(for: offsetMinutes)
         let startOfToday = cal.startOfDay(for: now)
         let startMs = startOfToday.timeIntervalSince1970 * 1000
@@ -174,6 +230,7 @@ final class TaskLiveActivityManager {
         var completedCount = 0
 
         for task in tasks {
+            guard Self.taskMatchesTag(task, selectedTag: effectiveTag) else { continue }
             if task.completed == true {
                 completedCount += 1
                 continue
@@ -250,8 +307,84 @@ final class TaskLiveActivityManager {
             todayRows: Array(todayDrafts.prefix(8).map { $0.row }),
             weekRows: Array(weekDrafts.prefix(8).map { $0.row }),
             isStale: isStale,
-            errorMessage: nil
+            errorMessage: nil,
+            selectedTag: effectiveTag,
+            availableTags: availableTags
         )
+    }
+
+    private static func normalizedTaskTags(_ raw: [String]?) -> [String] {
+        guard let raw = raw else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in raw {
+            let tag = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            if seen.insert(tag.lowercased()).inserted {
+                result.append(tag)
+            }
+        }
+        return result
+    }
+
+    private static func availableTags(in tasks: [LiveTaskItem]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for task in tasks {
+            for tag in normalizedTaskTags(task.tags) {
+                if seen.insert(tag.lowercased()).inserted {
+                    result.append(tag)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func effectiveTag(_ selectedTag: String?, availableTags: [String]) -> String? {
+        guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return nil }
+        return availableTags.first {
+            $0.caseInsensitiveCompare(selectedTag) == .orderedSame
+        }
+    }
+
+    private static func taskMatchesTag(_ task: LiveTaskItem, selectedTag: String?) -> Bool {
+        guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return true }
+        return normalizedTaskTags(task.tags).contains {
+            $0.caseInsensitiveCompare(selectedTag) == .orderedSame
+        }
+    }
+
+    /// 用户点锁屏上的标签胶囊后，用本地任务快照立即按新标签重算并刷新活动，随后再后台同步。
+    func refreshActivitiesForTagChange() async {
+        let activities = Activity<TaskActivityAttributes>.activities
+        let rangeDays = TaskLiveActivityRange.selectedDays
+        let storedTag = TaskLiveActivityTagSettings.selectedTag
+
+        if let snapshot = loadTaskSnapshot() {
+            let state = Self.makeState(
+                tasks: snapshot.tasks,
+                offsetMinutes: snapshot.offsetMinutes,
+                now: Date(),
+                isStale: activities.first?.content.state.isStale ?? false,
+                selectedRangeDays: rangeDays,
+                selectedTag: storedTag
+            )
+            TaskLiveActivityTagSettings.selectedTag = state.selectedTag
+            await apply(state)
+        } else if !activities.isEmpty {
+            var latestState: TaskActivityAttributes.ContentState?
+            for activity in activities {
+                var state = activity.content.state
+                state.selectedRangeDays = rangeDays
+                state.selectedTag = Self.effectiveTag(storedTag, availableTags: state.tagOptions)
+                latestState = state
+                await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(45 * 60)))
+            }
+            if let state = latestState, let data = try? JSONEncoder().encode(state) {
+                UserDefaults.standard.set(data, forKey: cacheKey)
+            }
+        }
+        scheduleSync(delay: 0.6)
     }
 
     private static func validTimestamp(_ value: Double?) -> Double? {
@@ -320,6 +453,29 @@ struct SelectLiveRangeIntent: LiveActivityIntent {
         if let state = latestState, let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: TaskLiveActivityRange.cacheKey)
         }
+        return .result()
+    }
+}
+
+/// 锁屏实时活动里的标签筛选胶囊：点一下依次切换「全部 → 各标签」，不打开 App。
+struct SelectLiveTagIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "切换实时活动标签筛选"
+    static var description = IntentDescription("依次切换锁屏实时活动按哪个标签筛选任务")
+    static var openAppWhenRun: Bool { false }
+
+    @Parameter(title: "标签")
+    var tag: String
+
+    init(tag: String) {
+        self.tag = tag
+    }
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        TaskLiveActivityTagSettings.selectedTag = trimmed.isEmpty ? nil : trimmed
+        await TaskLiveActivityManager.shared.refreshActivitiesForTagChange()
         return .result()
     }
 }
