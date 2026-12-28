@@ -330,7 +330,7 @@ final class TaskLiveActivityManager {
     private static func availableTags(in tasks: [LiveTaskItem]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
-        for task in tasks {
+        for task in tasks where task.completed != true {
             for tag in normalizedTaskTags(task.tags) {
                 if seen.insert(tag.lowercased()).inserted {
                     result.append(tag)
@@ -342,6 +342,7 @@ final class TaskLiveActivityManager {
 
     private static func effectiveTag(_ selectedTag: String?, availableTags: [String]) -> String? {
         guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return nil }
+        if selectedTag == TaskTagFilterValue.untagged { return selectedTag }
         return availableTags.first {
             $0.caseInsensitiveCompare(selectedTag) == .orderedSame
         }
@@ -349,7 +350,11 @@ final class TaskLiveActivityManager {
 
     private static func taskMatchesTag(_ task: LiveTaskItem, selectedTag: String?) -> Bool {
         guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return true }
-        return normalizedTaskTags(task.tags).contains {
+        let tags = normalizedTaskTags(task.tags)
+        if selectedTag == TaskTagFilterValue.untagged {
+            return tags.isEmpty
+        }
+        return tags.contains {
             $0.caseInsensitiveCompare(selectedTag) == .orderedSame
         }
     }
@@ -457,7 +462,7 @@ struct SelectLiveRangeIntent: LiveActivityIntent {
     }
 }
 
-/// 锁屏实时活动里的标签筛选胶囊：点一下依次切换「全部 → 各标签」，不打开 App。
+/// 锁屏实时活动里的标签筛选胶囊：点一下依次切换「全部 → 无标签 → 各标签」，不打开 App。
 struct SelectLiveTagIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "切换实时活动标签筛选"
     static var description = IntentDescription("依次切换锁屏实时活动按哪个标签筛选任务")

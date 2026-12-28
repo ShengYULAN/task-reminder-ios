@@ -23,6 +23,11 @@ enum TaskLiveActivityRange: Int, CaseIterable {
     static let cacheKey = "tm.live.cache.v2"
 }
 
+/// 小组件与实时活动共用的标签筛选特殊值：「无标签」= 只显示没有任何标签的任务。
+enum TaskTagFilterValue {
+    static let untagged = "__tm_untagged__"
+}
+
 /// 保存在主 App 的 UserDefaults 里；实时活动里的标签筛选选择（nil = 全部）。
 enum TaskLiveActivityTagSettings {
     private static let selectedKey = "tm.live.tagFilter"
@@ -59,7 +64,7 @@ struct TaskActivityAttributes: ActivityAttributes {
         var weekRows: [TaskActivityRow]
         var isStale: Bool
         var errorMessage: String?
-        /// 当前按哪个标签筛选；nil 表示「全部」。
+        /// 当前按哪个标签筛选；nil 表示「全部」，`TaskTagFilterValue.untagged` 表示「无标签」。
         var selectedTag: String? = nil
         /// 当前任务里出现过的全部标签，用于在锁屏上循环切换。
         var availableTags: [String]? = nil
@@ -69,7 +74,15 @@ struct TaskActivityAttributes: ActivityAttributes {
         }
 
         var selectedTagLabel: String {
-            selectedTag.map { "#\($0)" } ?? "全部"
+            guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return "全部" }
+            if selectedTag == TaskTagFilterValue.untagged { return "无标签" }
+            return "#\(selectedTag)"
+        }
+
+        /// 动态岛等位置显示当前激活筛选的短文案；「全部」时不显示。
+        var selectedTagBadgeText: String? {
+            guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return nil }
+            return selectedTag == TaskTagFilterValue.untagged ? "无标签" : "#\(selectedTag)"
         }
 
         var selectedRange: TaskLiveActivityRange {

@@ -208,7 +208,7 @@ struct SelectLiveRangeIntent: LiveActivityIntent {
     }
 }
 
-// 实时活动标签筛选：锁屏空间有限，点标签胶囊依次切换「全部 → 各标签」。
+// 实时活动标签筛选：锁屏空间有限，点标签胶囊依次切换「全部 → 无标签 → 各标签」。
 // 同样在主 App 的 LiveActivityManager.swift 里实现真正的筛选和更新逻辑。
 struct SelectLiveTagIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "切换实时活动标签筛选"
@@ -263,7 +263,11 @@ private func normalizedTaskTags(_ raw: [String]?) -> [String] {
 
 private func taskMatchesTag(_ task: TaskItem, selectedTag: String?) -> Bool {
     guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return true }
-    return normalizedTaskTags(task.tags).contains {
+    let tags = normalizedTaskTags(task.tags)
+    if selectedTag == TaskTagFilterValue.untagged {
+        return tags.isEmpty
+    }
+    return tags.contains {
         $0.caseInsensitiveCompare(selectedTag) == .orderedSame
     }
 }
@@ -272,7 +276,7 @@ enum TaskTagFilter {
     static func availableTags(in tasks: [TaskItem]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
-        for task in tasks {
+        for task in tasks where task.completed != true {
             for tag in normalizedTaskTags(task.tags) {
                 let key = tag.lowercased()
                 if seen.insert(key).inserted {
@@ -285,6 +289,7 @@ enum TaskTagFilter {
 
     static func effectiveTag(_ selectedTag: String?, availableTags: [String]) -> String? {
         guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return nil }
+        if selectedTag == TaskTagFilterValue.untagged { return selectedTag }
         return availableTags.first {
             $0.caseInsensitiveCompare(selectedTag) == .orderedSame
         }
@@ -1015,7 +1020,6 @@ private struct WeekTaskDraft {
 struct WeekModel {
     let rows: [WeekTaskRow]
     let pendingCount: Int
-    let completedCount: Int
     let overdueCount: Int
     let dateRangeText: String
     let isStale: Bool
@@ -1046,14 +1050,13 @@ struct WeekModel {
         let effectiveTag = TaskTagFilter.effectiveTag(selectedTag, availableTags: tags)
         self.availableTags = tags
         self.selectedTag = effectiveTag
-        self.isTagPickerOpen = tagPickerOpen && !pickerOpen && !tags.isEmpty
+        self.isTagPickerOpen = tagPickerOpen && !pickerOpen && (!tags.isEmpty || effectiveTag != nil)
 
         var overdueDrafts: [WeekTaskDraft] = []
         var pendingDrafts: [WeekTaskDraft] = []
-        var completedDrafts: [WeekTaskDraft] = []
 
-        for task in entry.tasks where taskMatchesTag(task, selectedTag: effectiveTag) {
-            let completed = task.completed == true
+        // 桌面小组件只展示未完成任务，已完成任务不再出现在列表或统计里
+        for task in entry.tasks where task.completed != true && taskMatchesTag(task, selectedTag: effectiveTag) {
             let due = validTimestamp(task.dueAt)
             let remind = validTimestamp(task.remindAt)
             let created = task.createdAt ?? 0
@@ -1061,7 +1064,7 @@ struct WeekModel {
             let title = rawTitle.isEmpty ? "未命名任务" : rawTitle
 
             // 已过期且没完成的：单独置顶成「逾期」
-            if !completed, let due = due, due < startMs {
+            if let due = due, due < startMs {
                 let dueDate = Date(timeIntervalSince1970: due / 1000.0)
                 let row = WeekTaskRow(
                     id: task.id,
@@ -1121,14 +1124,9 @@ struct WeekModel {
                 timeLabel: timeLabel,
                 dayIndex: dayIndex,
                 isOverdue: false,
-                isCompleted: completed
+                isCompleted: false
             )
-            let draft = WeekTaskDraft(row: row, sortMs: planMs, createdMs: created)
-            if completed {
-                completedDrafts.append(draft)
-            } else {
-                pendingDrafts.append(draft)
-            }
+            pendingDrafts.append(WeekTaskDraft(row: row, sortMs: planMs, createdMs: created))
         }
 
         let sortClosure: (WeekTaskDraft, WeekTaskDraft) -> Bool = { a, b in
@@ -1139,12 +1137,10 @@ struct WeekModel {
 
         let overdueSorted = overdueDrafts.sorted(by: sortClosure)
         let pendingSorted = pendingDrafts.sorted(by: sortClosure)
-        let completedSorted = completedDrafts.sorted(by: sortClosure)
 
-        self.rows = overdueSorted.map { $0.row } + pendingSorted.map { $0.row } + completedSorted.map { $0.row }
+        self.rows = overdueSorted.map { $0.row } + pendingSorted.map { $0.row }
         self.overdueCount = overdueSorted.count
         self.pendingCount = overdueSorted.count + pendingSorted.count
-        self.completedCount = completedSorted.count
         if range == .oneDay {
             let weekday = cal.dateComponents([.weekday], from: start).weekday ?? 1
             self.dateRangeText = monthDayText(start, offsetMinutes: offset) + " " + weekdayName(weekday)
@@ -1158,25 +1154,27 @@ struct WeekModel {
     var rangeDays: Int { max(1, range.rawValue) }
 
     var selectedTagLabel: String {
-        selectedTag.map { "#\($0)" } ?? "全部"
+        guard let selectedTag = selectedTag, !selectedTag.isEmpty else { return "全部" }
+        if selectedTag == TaskTagFilterValue.untagged { return "无标签" }
+        return "#\(selectedTag)"
     }
 
     var selectedTagLongLabel: String {
-        selectedTag.map { "#\($0)" } ?? "全部标签"
+        selectedTag == nil ? "全部标签" : selectedTagLabel
     }
 
     var emptyTitle: String {
-        if let tag = selectedTag {
-            return range == .oneDay ? "今天没有「#\(tag)」的任务" : "未来 \(rangeDays) 天没有「#\(tag)」的任务"
-        }
-        return range == .oneDay ? "今天没有安排" : "未来 \(rangeDays) 天没有安排"
+        let rangePrefix = range == .oneDay ? "今天" : "未来 \(rangeDays) 天"
+        guard let selectedTag = selectedTag else { return rangePrefix + "没有待办任务" }
+        if selectedTag == TaskTagFilterValue.untagged { return rangePrefix + "没有无标签的待办任务" }
+        return rangePrefix + "没有「#\(selectedTag)」的待办任务"
     }
 
     var smallEmptyTitle: String {
-        if let tag = selectedTag {
-            return range == .oneDay ? "今天没有\n#\(tag)" : "\(rangeDays) 天内\n没有 #\(tag)"
-        }
-        return range == .oneDay ? "今天\n没安排" : "未来 \(rangeDays) 天\n没安排"
+        let rangePrefix = range == .oneDay ? "今天" : "\(rangeDays) 天内"
+        guard let selectedTag = selectedTag else { return rangePrefix + "\n没待办" }
+        if selectedTag == TaskTagFilterValue.untagged { return rangePrefix + "\n没有无标签任务" }
+        return rangePrefix + "\n没有 #\(selectedTag)"
     }
 
     var allDoneText: String {
@@ -1189,12 +1187,11 @@ struct WeekModel {
 
     var badgeText: String {
         if rows.isEmpty { return "暂无" }
-        if pendingCount == 0 { return "全部完成" }
         return "\(pendingCount) 项待办"
     }
 
     var nextPending: WeekTaskRow? {
-        rows.first { !$0.isCompleted }
+        rows.first
     }
 }
 
@@ -1323,7 +1320,7 @@ struct WeekTagFilterButton: View {
     var compact: Bool = false
 
     var body: some View {
-        if !model.availableTags.isEmpty {
+        if !model.availableTags.isEmpty || model.selectedTag != nil {
             Button(intent: ToggleWeekTagPickerIntent()) {
                 HStack(spacing: 2) {
                     Text(model.selectedTagLabel)
@@ -1363,8 +1360,11 @@ struct WeekTagPickerView: View {
     var compact: Bool = false
 
     private var options: [(value: String, title: String)] {
-        let maxTags = compact ? 7 : 11
-        var result: [(value: String, title: String)] = [("", "全部")]
+        let maxTags = compact ? 6 : 10
+        var result: [(value: String, title: String)] = [
+            ("", "全部"),
+            (TaskTagFilterValue.untagged, "无标签")
+        ]
         for tag in availableTags.prefix(maxTags) {
             result.append((tag, "#\(tag)"))
         }
@@ -1406,7 +1406,7 @@ struct WeekTagPickerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(option.value.isEmpty ? "全部标签" : "标签\(option.title)")
+                .accessibilityLabel(option.value.isEmpty ? "全部标签" : (option.value == TaskTagFilterValue.untagged ? "无标签" : "标签\(option.title)"))
             }
         }
     }
@@ -1542,20 +1542,25 @@ struct WeekEmptyView: View {
     let rangeDays: Int
     var filterTag: String? = nil
 
+    private var filterLabel: String? {
+        guard let filterTag = filterTag, !filterTag.isEmpty else { return nil }
+        return filterTag == TaskTagFilterValue.untagged ? "无标签" : "#\(filterTag)"
+    }
+
     private var title: String {
-        if let filterTag = filterTag {
-            return rangeDays == 1 ? "今天没有「#\(filterTag)」的任务" : "未来 \(rangeDays) 天没有「#\(filterTag)」的任务"
+        if let filterLabel = filterLabel {
+            return rangeDays == 1 ? "今天没有「\(filterLabel)」的待办任务" : "未来 \(rangeDays) 天没有「\(filterLabel)」的待办任务"
         }
-        return rangeDays == 1 ? "今天没有安排" : "未来 \(rangeDays) 天没有安排"
+        return rangeDays == 1 ? "今天没有待办任务" : "未来 \(rangeDays) 天没有待办任务"
     }
 
     private var subtitle: String {
-        filterTag == nil ? "好好休息，或点开「任务」加一条" : "换个标签，或点开「任务」加一条"
+        filterLabel == nil ? "好好休息，或点开「任务」加一条" : "换个筛选，或点开「任务」加一条"
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: filterTag == nil ? "calendar" : "tag")
+            Image(systemName: filterLabel == nil ? "calendar" : "tag")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Palette.accent)
                 .frame(width: 34, height: 34)
@@ -1627,7 +1632,7 @@ struct WeekSmallWidgetView: View {
                     .font(.system(size: 19, weight: .heavy))
                     .foregroundStyle(Palette.text)
                     .lineSpacing(1)
-                Text("好好休息 🎉")
+                Text(model.selectedTag == nil ? "好好休息 🎉" : "换个筛选看看")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Palette.secondary)
                 Spacer(minLength: 0)
@@ -1646,11 +1651,6 @@ struct WeekSmallWidgetView: View {
                             .foregroundStyle(Palette.text)
                         Spacer(minLength: 0)
                     }
-                }
-                if model.completedCount > 0 {
-                    Text("已完成 \(model.completedCount) 项")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(Palette.secondary)
                 }
                 Spacer(minLength: 0)
                 if let next = model.nextPending {
@@ -1721,7 +1721,7 @@ struct WeekMediumWidgetView: View {
                         .foregroundStyle(Palette.secondary)
                         .lineLimit(1)
                 } else if model.selectedTag != nil {
-                    Text("标签 \(model.selectedTagLabel) · 共 \(model.rows.count) 项")
+                    Text("\(model.selectedTagLongLabel) · 共 \(model.rows.count) 项")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Palette.secondary)
                         .lineLimit(1)
@@ -1786,10 +1786,9 @@ struct WeekLargeWidgetView: View {
     }
 
     private var footerText: String {
-        let tagPrefix = model.selectedTag.map { "标签 #\($0) · " } ?? ""
+        let tagPrefix = model.selectedTag != nil ? "\(model.selectedTagLabel) · " : ""
         let more = max(0, model.rows.count - visibleTasks.count)
         if more > 0 { return tagPrefix + "还有 \(more) 项 · 点击打开「任务」查看全部" }
-        if model.pendingCount == 0 { return tagPrefix + model.allDoneFooterText }
         if model.overdueCount > 0 { return tagPrefix + "共 \(model.rows.count) 项 · 含逾期 \(model.overdueCount) 项 · 点击打开「任务」" }
         if model.rangeDays == 1 { return tagPrefix + "共 \(model.rows.count) 项 · 今天 · 点击打开「任务」" }
         return tagPrefix + "共 \(model.rows.count) 项 · 今天起 \(model.rangeDays) 天 · 点击打开「任务」"
@@ -2002,8 +2001,8 @@ struct TaskLiveActivityWidget: Widget {
                     HStack(spacing: 4) {
                         Image(systemName: "checklist")
                         Text("任务")
-                        if let tag = context.state.selectedTag {
-                            Text("#\(tag)")
+                        if let tagText = context.state.selectedTagBadgeText {
+                            Text(tagText)
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.75))
                                 .lineLimit(1)
@@ -2020,7 +2019,7 @@ struct TaskLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 3) {
                         if context.state.currentRows.isEmpty {
-                            Text(context.state.selectedTag.map { "暂无 #\($0) 的待办任务" } ?? "暂无待办任务")
+                            Text(context.state.selectedTag != nil ? "暂无「\(context.state.selectedTagLabel)」的待办任务" : "暂无待办任务")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.82))
                         } else {
@@ -2077,8 +2076,8 @@ struct TaskLiveActivityLockScreenView: View {
     }
 
     private var emptyText: String {
-        if let tag = state.selectedTag {
-            return state.selectedRange == .today ? "今天没有「#\(tag)」的任务" : "一周内没有「#\(tag)」的待办任务"
+        if state.selectedTag != nil {
+            return state.selectedRange == .today ? "今天没有「\(state.selectedTagLabel)」的任务" : "一周内没有「\(state.selectedTagLabel)」的待办任务"
         }
         return state.selectedRange == .today ? "今天没有要做的任务" : "一周内没有待办任务"
     }
@@ -2140,8 +2139,7 @@ struct TaskLiveActivityLockScreenView: View {
 
     private var nextTagForCycle: String {
         let tags = state.tagOptions
-        guard !tags.isEmpty else { return "" }
-        let options: [String?] = [nil] + tags.map { Optional($0) }
+        let options: [String?] = [nil, TaskTagFilterValue.untagged] + tags.map { Optional($0) }
         let current = state.selectedTag
         let currentIndex = options.firstIndex { option in
             switch (option, current) {
@@ -2158,12 +2156,14 @@ struct TaskLiveActivityLockScreenView: View {
 
     private var nextTagLabel: String {
         let next = nextTagForCycle
-        return next.isEmpty ? "全部" : "#\(next)"
+        if next.isEmpty { return "全部" }
+        if next == TaskTagFilterValue.untagged { return "无标签" }
+        return "#\(next)"
     }
 
     @ViewBuilder
     private var liveTagFilterButton: some View {
-        if !state.tagOptions.isEmpty {
+        if !state.tagOptions.isEmpty || state.selectedTag != nil {
             Button(intent: SelectLiveTagIntent(tag: nextTagForCycle)) {
                 HStack(spacing: 1.5) {
                     Text(state.selectedTagLabel)
