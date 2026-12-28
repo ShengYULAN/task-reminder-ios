@@ -181,7 +181,9 @@ final class TaskLiveActivityManager {
         }
 
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(45 * 60))
-        let existing = Activity<TaskActivityAttributes>.activities
+        // 只复用仍然 active 的活动；App 升级/重装后系统可能留下 ended 的旧活动，
+        // 若把它当成“已存在”去 update，会导致新版本首次启动时没有可显示的实时活动。
+        let existing = Activity<TaskActivityAttributes>.activities.filter { $0.activityState == .active }
 
         if existing.isEmpty {
             do {
@@ -361,7 +363,7 @@ final class TaskLiveActivityManager {
 
     /// 用户点锁屏上的标签胶囊后，用本地任务快照立即按新标签重算并刷新活动，随后再后台同步。
     func refreshActivitiesForTagChange() async {
-        let activities = Activity<TaskActivityAttributes>.activities
+        let activities = Activity<TaskActivityAttributes>.activities.filter { $0.activityState == .active }
         let rangeDays = TaskLiveActivityRange.selectedDays
         let storedTag = TaskLiveActivityTagSettings.selectedTag
 
@@ -448,7 +450,7 @@ struct SelectLiveRangeIntent: LiveActivityIntent {
         TaskLiveActivityRange.selectedDays = normalized
 
         var latestState: TaskActivityAttributes.ContentState?
-        for activity in Activity<TaskActivityAttributes>.activities {
+        for activity in Activity<TaskActivityAttributes>.activities where activity.activityState == .active {
             var state = activity.content.state
             state.selectedRangeDays = normalized
             latestState = state
